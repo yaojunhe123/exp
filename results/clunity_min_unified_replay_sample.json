@@ -1,0 +1,53 @@
+{
+  "first_seeds": {
+    "equal_pole": {
+      "ok": 1,
+      "ops": 774,
+      "seed": 9100,
+      "zero_epoch_viol": 1
+    },
+    "lifelong": {
+      "drain_ok": 1,
+      "ok": 1,
+      "ops": 2856,
+      "r2_ok": 1,
+      "r3_ok": 1,
+      "seed": 9500
+    },
+    "readout": {
+      "grow_xor3_ok": 1,
+      "ident_ok": 1,
+      "ops": 151004,
+      "seed": 9000,
+      "stress_ok": 1,
+      "xor2_ok": 1
+    },
+    "smooth_1d": {
+      "cl_r2": 996,
+      "cl_rmse": 19,
+      "mlp_rmse": 53,
+      "ok": 1,
+      "ops": 779247,
+      "seed": 9200
+    },
+    "smooth_2d": {
+      "cl_r2": 989,
+      "cl_rmse": 22,
+      "mlp_rmse": 34,
+      "ok": 1,
+      "ops": 4998240,
+      "seed": 9250
+    },
+    "structure": {
+      "coupled_infeasible_ok": 1,
+      "k24_ok": 1,
+      "k24_queries": 169,
+      "k8_ok": 1,
+      "k8_queries": 169,
+      "m8_ok": 1,
+      "m8_queries": 17,
+      "rewire_ok": 1,
+      "seed": 9300
+    }
+  }
+}

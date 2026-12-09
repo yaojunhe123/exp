@@ -1,0 +1,738 @@
+"""Comprehensive 8-test verification suite for the compressed unified `clunity_min` package."""
+from __future__ import annotations
+
+import ast
+import glob
+import math
+import os
+import random
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import pytest
+
+from clunity_min import (
+    BIPOLAR_ZERO,
+    Bipolar,
+    Channel,
+    ContractCase,
+    Frame,
+    Graph,
+    InFlightPacket,
+    InputPort,
+    LiveSystem,
+    Node,
+    OracleAuthority,
+    PortReadout,
+    Receiver,
+    RevisionBudget,
+    Snapshot,
+    SupervisionTarget,
+    TaskContract,
+    UnifiedBrain,
+    assert_no_floats,
+    make_snapshot,
+    round_div,
+    step_graph,
+)
+from clunity_min.kernel import (
+    SCALE,
+    _compile_episodes,
+    _forward_backward_compiled,
+    run_pullback_revision,
+)
+
+
+def _signed_int_read(v: int) -> Bipolar:
+    return Bipolar.signed(v)
+
+
+def _issue_uid_seq(oracle: OracleAuthority, live: LiveSystem, start_uid: int, count: int = 1) -> Tuple[str, ...]:
+    uids: List[str] = []
+    for i in range(count):
+        uid = f"rcpt_{start_uid}_{i}"
+        rec = oracle.issue(
+            uid=uid,
+            version=live.graph.version,
+            tick_idx=live.snapshot.tick_idx,
+            live_step_seq=live.snapshot.live_step_seq,
+            source_id="ENV",
+            receiver_id="OUT",
+            slot_name="out",
+            observed_value=i,
+        )
+        live.record_receipt(rec)
+        uids.append(uid)
+    return tuple(uids)
+
+
+def test_clunity_min_ast_zero_float_zero_mode_and_size_budget() -> None:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    files = sorted(glob.glob(os.path.join(root, "clunity_min", "*.py")))
+    assert len(files) >= 6
+    total_lines = 0
+    banned_imports = {"numpy", "torch", "scipy", "clunity_ref_v1", "clunity_ref_v2", "native_clunity", "native_clunity_v2"}
+    banned_mode_tokens = ("mode ==", "if mode", "XOR2", "XOR3", "high_res_mode", "smooth1d", "Stage ")
+    for fp in files:
+        src = open(fp, encoding="utf-8").read()
+        total_lines += len(src.splitlines())
+        tree = ast.parse(src, filename=fp)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, float):
+                raise AssertionError(f"Float constant found in {fp}:{node.lineno}")
+            if isinstance(node, ast.Name) and node.id == "float":
+                raise AssertionError(f"float identifier found in {fp}:{node.lineno}")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in banned_imports, f"Banned import {alias.name} in {fp}"
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in banned_imports, f"Banned import {node.module} in {fp}"
+        for tok in banned_mode_tokens:
+            assert tok not in src, f"Forbidden mode/task token {tok!r} in {fp}"
+    assert total_lines < 2400, f"clunity_min line budget exceeded: {total_lines} >= 2400"
+
+
+def test_clunity_min_unified_readout_512_central_diff_and_midpoint_adjoint() -> None:
+    # 1. Exact algebraic identity u = a*d + b*|d| + c*tau == ap*e_+ + an*e_- + at*tau
+    for p in range(0, 7):
+        for n in range(0, 7):
+            z = Bipolar(p, n)
+            d = p - n
+            tau = min(p, n)
+            for a in (-3, 0, 2):
+                for b in (-2, 1, 3):
+                    for c in (-2, 0, 4):
+                        ro = PortReadout.from_abc("out", a, b, c, divisor=1)
+                        assert ro.evaluate_numerator(z) == a * d + b * abs(d) + c * tau
+
+    # 2. 512 random interior (P != N) finite-diff adjoint checks + input pole propagation
+    rng = random.Random(2026)
+    g = Graph(
+        version=1,
+        nodes=(
+            Node(
+                "H",
+                1,
+                4,
+                0,
+                ("STEP",),
+                (InputPort("x0", -64, 64),),
+                (Bipolar(2, 1),),
+                ((Bipolar(3, 1),),),
+                (PortReadout("h_out", "scalar", 2, 1, 3, divisor=1, learnable=True),),
+            ),
+            Node(
+                "A",
+                1,
+                4,
+                0,
+                ("STEP",),
+                (InputPort("xh", -256, 256, accepts_external=False), InputPort("x1", -64, 64)),
+                (Bipolar(1, 2),),
+                ((Bipolar(2, 0), Bipolar(1, 3)),),
+                (PortReadout("out", "scalar", 3, -1, 2, divisor=1, learnable=True),),
+            ),
+        ),
+        channels=(
+            Channel("ch_h_a", "H", "h_out", "A", "xh", delay=0),
+            Channel("ch_a_out", "A", "out", "OUT", "out", delay=0, dest_is_external=True),
+        ),
+        receivers=(Receiver("OUT", {"out": (-4096, 4096)}),),
+    )
+
+    def _loss_int(gr: Graph, x0v: Bipolar, x1v: Bipolar, tgt: int) -> int:
+        sr = step_graph(gr, make_snapshot(gr), Frame(external_inputs={"H": {"x0": x0v}, "A": {"x1": x1v}}))
+        pred = int(sr.deliveries[0].value)
+        return (pred - tgt) * (pred - tgt)
+
+    interior_checked = 0
+    while interior_checked < 512:
+        x0v = Bipolar(rng.randint(0, 8), rng.randint(0, 8))
+        x1v = Bipolar(rng.randint(0, 8), rng.randint(0, 8))
+        hb = Bipolar(rng.randint(0, 6), rng.randint(0, 6))
+        hw = Bipolar(rng.randint(0, 5), rng.randint(0, 5))
+        ab = Bipolar(rng.randint(0, 6), rng.randint(0, 6))
+        aw0 = Bipolar(rng.randint(1, 5), rng.randint(0, 4))
+        aw1 = Bipolar(rng.randint(0, 5), rng.randint(0, 5))
+        gh = g.replace_node(Node("H", 1, 4, 0, ("STEP",), g.node("H").input_ports, (hb,), ((hw,),), g.node("H").outputs))
+        gh = gh.replace_node(Node("A", 1, 4, 0, ("STEP",), gh.node("A").input_ports, (ab,), ((aw0, aw1),), gh.node("A").outputs))
+        sr0 = step_graph(gh, make_snapshot(gh), Frame(external_inputs={"H": {"x0": x0v}, "A": {"x1": x1v}}))
+        p_h, p_a = sr0.node_poles["H"], sr0.node_poles["A"]
+        yh_net = gh.node("H").outputs[0].evaluate(p_h)
+        if p_h.pos == p_h.neg or p_a.pos == p_a.neg or yh_net == 0:
+            continue
+        tgt = int(sr0.deliveries[0].value) + rng.choice([-3, 3])
+        ep = (make_snapshot(gh), (Frame(external_inputs={"H": {"x0": x0v}, "A": {"x1": x1v}}),), (SupervisionTarget(0, "OUT", "out", tgt),))
+        cplan = _compile_episodes(gh, (ep,))
+        sh_b = {("H", 0): [hb.pos * SCALE, hb.neg * SCALE], ("A", 0): [ab.pos * SCALE, ab.neg * SCALE]}
+        sh_w = {("H", 0, 0): [hw.pos * SCALE, hw.neg * SCALE], ("A", 0, 0): [aw0.pos * SCALE, aw0.neg * SCALE], ("A", 0, 1): [aw1.pos * SCALE, aw1.neg * SCALE]}
+        sh_ro = {("H", "h_out"): [2 * SCALE, 1 * SCALE, 3 * SCALE], ("A", "out"): [3 * SCALE, -1 * SCALE, 2 * SCALE]}
+        gb, gw, gro, _ls, _ops = _forward_backward_compiled(
+            cplan, gh, {"H", "A"}, sh_b, sh_w, sh_ro, w_caps={"H": 16, "A": 16}, b_caps={"H": 16, "A": 16}
+        )
+        # Central diff (with d=1 so 2*(pred-tgt) vs (f(x+1)-f(x-1))/2 requires no curvature if linear; verify sign & second-order correction: dL/dx = (f(+1)-f(-1))/2 if step=1 on linear!)
+        # Note: L = (y - tgt)^2 has L(y+k) - L(y-k) = 2*(y-tgt)*k + ... = 4*k*(y-tgt)/2 => EXACT central diff == 2*(y-tgt)*dy/dtheta when y is affine locally!
+        for is_p, delta_b in ((0, (1, 0)), (1, (0, 1))):
+            gh_p = gh.replace_node(Node("A", 1, 4, 0, ("STEP",), gh.node("A").input_ports, (Bipolar(ab.pos + delta_b[0], ab.neg + delta_b[1]),), ((aw0, aw1),), gh.node("A").outputs))
+            gh_m = gh.replace_node(Node("A", 1, 4, 0, ("STEP",), gh.node("A").input_ports, (Bipolar(max(0, ab.pos - delta_b[0]), max(0, ab.neg - delta_b[1])),), ((aw0, aw1),), gh.node("A").outputs))
+            if ab.pos > 0 and ab.neg > 0:
+                srp = step_graph(gh_p, make_snapshot(gh_p), Frame(external_inputs={"H": {"x0": x0v}, "A": {"x1": x1v}}))
+                srm = step_graph(gh_m, make_snapshot(gh_m), Frame(external_inputs={"H": {"x0": x0v}, "A": {"x1": x1v}}))
+                if srp.node_poles["A"].pos > srp.node_poles["A"].neg and srm.node_poles["A"].pos > srm.node_poles["A"].neg or (srp.node_poles["A"].pos < srp.node_poles["A"].neg and srm.node_poles["A"].pos < srm.node_poles["A"].neg):
+                    fd = _loss_int(gh_p, x0v, x1v, tgt) - _loss_int(gh_m, x0v, x1v, tgt)
+                    assert fd * (SCALE // 4) == gb[("A", 0)][is_p]
+        # Exact upstream H readout & H weight central check
+        ro_a_p = PortReadout("out", "scalar", 3 + 1, -1, 2, divisor=1, learnable=True)
+        ro_a_m = PortReadout("out", "scalar", 3 - 1, -1, 2, divisor=1, learnable=True)
+        gh_rp = gh.replace_node(Node("A", 1, 4, 0, ("STEP",), gh.node("A").input_ports, (ab,), ((aw0, aw1),), (ro_a_p,)))
+        gh_rm = gh.replace_node(Node("A", 1, 4, 0, ("STEP",), gh.node("A").input_ports, (ab,), ((aw0, aw1),), (ro_a_m,)))
+        assert (_loss_int(gh_rp, x0v, x1v, tgt) - _loss_int(gh_rm, x0v, x1v, tgt)) * (SCALE // 4) == gro[("A", "out")][0]
+        # Finite diff wrt H bias
+        if hb.pos > 0 and abs(p_h.pos - p_h.neg) > 2:
+            gh_hp = gh.replace_node(Node("H", 1, 4, 0, ("STEP",), gh.node("H").input_ports, (Bipolar(hb.pos + 1, hb.neg),), ((hw,),), gh.node("H").outputs))
+            gh_hm = gh.replace_node(Node("H", 1, 4, 0, ("STEP",), gh.node("H").input_ports, (Bipolar(hb.pos - 1, hb.neg),), ((hw,),), gh.node("H").outputs))
+            assert (_loss_int(gh_hp, x0v, x1v, tgt) - _loss_int(gh_hm, x0v, x1v, tgt)) * (SCALE // 4) == gb[("H", 0)][0]
+        interior_checked += 1
+
+    # 3. Exact P == N convex-midpoint adjoint check
+    g_eq = Graph(
+        version=1,
+        nodes=(Node("A", 1, 4, 0, ("STEP",), (InputPort("x", -64, 64),), (Bipolar(3, 3),), ((Bipolar(0, 0),),), (PortReadout("out", "scalar", 4, 2, 6, divisor=1, learnable=True),)),),
+        channels=(Channel("c", "A", "out", "OUT", "out", delay=0, dest_is_external=True),),
+        receivers=(Receiver("OUT", {"out": (-256, 256)}),),
+    )
+    ep_eq = (make_snapshot(g_eq), (Frame(external_inputs={"A": {"x": 0}}),), (SupervisionTarget(0, "OUT", "out", 17),))
+    cp_eq = _compile_episodes(g_eq, (ep_eq,))
+    gb_e, _, _, _, _ = _forward_backward_compiled(
+        cp_eq, g_eq, {"A"}, {("A", 0): [3 * SCALE, 3 * SCALE]}, {("A", 0, 0): [0, 0]}, {("A", "out"): [4 * SCALE, 2 * SCALE, 6 * SCALE]},
+        w_caps={"A": 8}, b_caps={"A": 8},
+    )
+    # y = 6*3 = 18, tgt = 17 => half-squared-error g_u = (18 - 17)*SCALE
+    # g_P = round_div(g_u * (4 + 6 - 2), 2) = 4*SCALE; g_N = round_div(g_u * (2 + 6 - 4), 2) = 2*SCALE
+    assert gb_e[("A", 0)] == [4 * SCALE, 2 * SCALE]
+
+
+def test_clunity_min_learnable_port_readout_stress_from_c0_xor2_relu_and_identifiability() -> None:
+    brain = UnifiedBrain()
+    # Part A: Learnable Stress from c=0 (same net, different tau!)
+    oracle = OracleAuthority("stress_secret")
+    g0 = Graph(
+        version=1,
+        nodes=(Node("A", 1, 4, 0, ("STEP",), (InputPort("x0", -32, 32),), (Bipolar(0, 0),), ((Bipolar(1, 0),),), (PortReadout.from_abc("out", 1, 0, 0, learnable=True),)),),
+        channels=(Channel("ch_out", "A", "out", "OUT", "out", delay=0, dest_is_external=True),),
+        receivers=(Receiver("OUT", {"out": (-512, 512)}),),
+    )
+    snap0 = make_snapshot(g0)
+    live = LiveSystem(g0, snap0, oracle)
+    # True target: y = 2*(P-N) + 3*min(P,N), i.e., a=2, b=0, c=3; starting from a=1, b=0, c=0
+    train_pairs = [(5, 1), (7, 3), (4, 0), (1, 4), (3, 5), (6, 2), (2, 6), (8, 4)]
+    unseen_pairs = [(6, 1), (8, 3), (3, 7), (9, 5), (4, 4), (0, 5)]
+    eps = []
+    cases = []
+    for i, (p, n) in enumerate(train_pairs):
+        y = 2 * (p - n) + 3 * min(p, n)
+        fr = Frame(external_inputs={"A": {"x0": Bipolar(p, n)}})
+        eps.append((snap0, (fr,), (SupervisionTarget(0, "OUT", "out", y),)))
+        cases.append(ContractCase(f"tr_{i}", (("A", 0),), (fr,), "OUT", "out", (y,)))
+    ct = TaskContract("stress_learn", "OUT", "out", tuple(cases))
+    uids = _issue_uid_seq(oracle, live, 1)
+    out = brain.revise_and_commit(
+        live,
+        target_node="A",
+        episodes=tuple(eps),
+        new_contract=ct,
+        receipt_uids=uids,
+        budget=RevisionBudget(max_param=8, n_epochs=160, n_restarts=4, learner_seed=7),
+        token_prefix="stress_c0",
+    )
+    assert out.status == "Committed"
+    assert live.graph.node("A").outputs[0].alpha_tau != 0
+    for p, n in unseen_pairs:
+        res = step_graph(live.graph, live.snapshot, Frame(external_inputs={"A": {"x0": Bipolar(p, n)}}))
+        assert res.deliveries[0].value == 2 * (p - n) + 3 * min(p, n)
+
+    # Part B: Identifiability control when all training data has tau=0 (should NOT invent nonzero stress coefficient? Wait: zero gradient on c keeps c=0!)
+    g_id = Graph(
+        version=1,
+        nodes=(Node("A", 1, 4, 0, ("STEP",), (InputPort("x0", -32, 32),), (Bipolar(0, 0),), ((Bipolar(1, 0),),), (PortReadout.from_abc("out", 1, 0, 0, learnable=True),)),),
+        channels=(Channel("ch_out", "A", "out", "OUT", "out", delay=0, dest_is_external=True),),
+        receivers=(Receiver("OUT", {"out": (-512, 512)}),),
+    )
+    ep_id = tuple((make_snapshot(g_id), (Frame(external_inputs={"A": {"x0": Bipolar(p, 0) if p >= 0 else Bipolar(0, -p)}}),), (SupervisionTarget(0, "OUT", "out", 2 * p),)) for p in (-3, -1, 2, 4))
+    rep_id = run_pullback_revision(g_id, ep_id, trainable_nodes=("A",), max_param=8, n_epochs=60, n_restarts=2)
+    assert rep_id.obstruction.kind == "NONE"
+    assert rep_id.candidate_graph.node("A").outputs[0].alpha_tau == 0
+
+    # Part C: Single-node native XOR2 via learned |d| readout (b=1)
+    g_x2 = Graph(
+        version=1,
+        nodes=(Node("A", 1, 4, 0, ("STEP",), (InputPort("x0", 0, 1), InputPort("x1", 0, 1)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(0, 1)),), (PortReadout("out", "scalar", 1, -1, 0, learnable=True),)),),
+        channels=(Channel("ch_out", "A", "out", "OUT", "out", delay=0, dest_is_external=True),),
+        receivers=(Receiver("OUT", {"out": (-16, 16)}),),
+    )
+    live_x2 = LiveSystem(g_x2, make_snapshot(g_x2), oracle)
+    ep_x2 = []
+    cs_x2 = []
+    for i, (a0, a1) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+        fr = Frame(external_inputs={"A": {"x0": a0, "x1": a1}})
+        y = a0 ^ a1
+        ep_x2.append((live_x2.snapshot, (fr,), (SupervisionTarget(0, "OUT", "out", y),)))
+        cs_x2.append(ContractCase(f"x2_{i}", (("A", 0),), (fr,), "OUT", "out", (y,)))
+    out_x2 = brain.revise_and_commit(
+        live_x2, target_node="A", episodes=tuple(ep_x2), new_contract=TaskContract("xor2", "OUT", "out", tuple(cs_x2)),
+        receipt_uids=_issue_uid_seq(oracle, live_x2, 2), budget=RevisionBudget(max_param=4, n_epochs=100, n_restarts=4), token_prefix="xor2",
+    )
+    assert out_x2.status == "Committed"
+
+    # Part D: Multi-node 2-layer ReLU XOR3
+    hs = tuple(
+        Node(f"H{i}", 1, 4, 0, ("STEP",), (InputPort("x0", 0, 1), InputPort("x1", 0, 1), InputPort("x2", 0, 1)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(1, 0), Bipolar(1, 0)),), (PortReadout("h", "scalar", 1, 0, 0),))
+        for i in range(3)
+    )
+    out_nd = Node("A", 1, 4, 0, ("STEP",), tuple(InputPort(f"h{i}", -64, 64, accepts_external=False) for i in range(3)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(0, 1), Bipolar(1, 0)),), (PortReadout("out", "scalar", 1, -1, 0),))
+    chs = tuple(Channel(f"c{i}", f"H{i}", "h", "A", f"h{i}") for i in range(3)) + (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),)
+    g_x3 = Graph(1, hs + (out_nd,), chs, (Receiver("OUT", {"out": (-64, 64)}),))
+    live_x3 = LiveSystem(g_x3, make_snapshot(g_x3), oracle)
+    ep_x3, cs_x3 = [], []
+    for i in range(8):
+        b0, b1, b2 = (i >> 2) & 1, (i >> 1) & 1, i & 1
+        y = b0 ^ b1 ^ b2
+        fr = Frame(external_inputs={f"H{k}": {"x0": b0, "x1": b1, "x2": b2} for k in range(3)})
+        ep_x3.append((live_x3.snapshot, (fr,), (SupervisionTarget(0, "OUT", "out", y),)))
+        cs_x3.append(ContractCase(f"x3_{i}", tuple((n, 0) for n in ("A", "H0", "H1", "H2")), (fr,), "OUT", "out", (y,)))
+    out_x3 = brain.revise_and_commit(
+        live_x3, target_node="A", trainable_nodes=("H0", "H1", "H2", "A"), episodes=tuple(ep_x3),
+        new_contract=TaskContract("xor3", "OUT", "out", tuple(cs_x3)), receipt_uids=_issue_uid_seq(oracle, live_x3, 3),
+        budget=RevisionBudget(max_param=6, n_epochs=160, n_restarts=6), token_prefix="xor3",
+    )
+    assert out_x3.status == "Committed" and out_x3.pullback_report is not None and out_x3.pullback_report.train_exact_errors == 0
+
+
+def test_clunity_min_exact_equal_pole_nullspace_zero_old_violation_every_epoch() -> None:
+    brain = UnifiedBrain()
+    oracle = OracleAuthority("nullspace_secret")
+    # Node A preserves immutable old net task `out_old = 2*x0 - x1` while learning `out_stress = stress_offset = min(P, N)`!
+    ro_old = PortReadout("out_old", "scalar", 1, -1, 0, immutable_old=True)
+    ro_new = PortReadout("out_new", "scalar", 0, 0, 1, learnable=False)
+    g0 = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (InputPort("x0"), InputPort("x1")), (Bipolar(0, 0),), ((Bipolar(2, 0), Bipolar(0, 1)),), (ro_old, ro_new)),),
+        (
+            Channel("ch_old", "A", "out_old", "OLD_RX", "v", delay=1, dest_is_external=True, init_value=0, immutable_old=True),
+            Channel("ch_new", "A", "out_new", "NEW_RX", "tau", delay=0, dest_is_external=True),
+            Channel("ch_old_ext", "A", "out_old", "OLD_EXT", "v", delay=0, dest_is_external=True),
+        ),
+        (Receiver("OLD_RX", {"v": (-256, 256)}), Receiver("NEW_RX", {"tau": (-256, 256)}), Receiver("OLD_EXT", {"v": (-256, 256)})),
+    )
+    snap0 = make_snapshot(g0)
+    old_cases = []
+    eps = []
+    new_cases = []
+    pairs = [(3, 1), (5, 2), (2, 4), (1, 1), (4, 0), (0, 3)]
+    for i, (x0, x1) in enumerate(pairs):
+        y_old = 2 * x0 - x1
+        fr = Frame(external_inputs={"A": {"x0": x0, "x1": x1}})
+        old_cases.append(ContractCase(f"old_{i}", (("A", 0),), (fr,), "OLD_EXT", "v", (y_old,)))
+        # Initial bias (0, 0) + (2*x0, x1) gives stress min(2*x0, x1). Shifting bias by equal poles (3, 3) adds +3 to BOTH P and N -> old net unchanged, new tau becomes min(2*x0+3, x1+3) = min(2*x0, x1) + 3!
+        y_new = min(2 * x0, x1) + 3
+        new_cases.append(ContractCase(f"new_{i}", (("A", 0),), (fr,), "NEW_RX", "tau", (y_new,)))
+        eps.append((snap0, (fr,), (SupervisionTarget(0, "OLD_EXT", "v", y_old, is_old=True), SupervisionTarget(0, "NEW_RX", "tau", y_new, is_old=False))))
+    old_ct = TaskContract("old_net_contract", "OLD_EXT", "v", tuple(old_cases), immutable_old=True)
+    new_ct = TaskContract("new_tau_contract", "NEW_RX", "tau", tuple(new_cases))
+
+    live = LiveSystem(g0, snap0, oracle, old_contracts=(old_ct,))
+    # Put an immutable delay=1 in-flight packet into live buffer before commit!
+    sr_pre = live.step_live(Frame(external_inputs={"A": {"x0": 4, "x1": 2}}))
+    assert len(live.snapshot.buffers) == 1 and live.snapshot.buffers[0].value == 6
+    out = brain.revise_and_commit(
+        live, target_node="A", episodes=tuple(eps), new_contract=new_ct, receipt_uids=_issue_uid_seq(oracle, live, 1),
+        budget=RevisionBudget(max_param=8, n_epochs=100, n_restarts=2, learner_seed=3), token_prefix="eqpole",
+    )
+    assert out.status == "Committed"
+    assert out.pullback_report is not None
+    assert all(v == 0 for v in out.pullback_report.old_violations_per_epoch), f"Non-zero old violations: {out.pullback_report.old_violations_per_epoch}"
+    assert live.graph.node("A").bias[0] == Bipolar(3, 3)
+    # Next live step drains old packet (6) cleanly and outputs new stress!
+    sr_post = live.step_live(Frame(external_inputs={"A": {"x0": 2, "x1": 1}}))
+    dmap = {(d.receiver_id, d.slot_name): d.value for d in sr_post.deliveries}
+    assert dmap[("OLD_RX", "v")] == 6
+    assert dmap[("OLD_EXT", "v")] == 3
+    assert dmap[("NEW_RX", "tau")] == min(4, 1) + 3
+
+
+def test_clunity_min_smooth_1d_2d_single_optimizer_vs_float64_mlp() -> None:
+    brain = UnifiedBrain()
+    oracle = OracleAuthority("smooth_secret")
+
+    def _mlp_float64_ref(train_x: List[List[float]], train_y: List[float], test_x: List[List[float]], h_dim: int = 12, steps: int = 350) -> List[float]:
+        r = random.Random(17)
+        nin = len(train_x[0])
+        w1 = [[r.uniform(-0.3, 0.3) for _ in range(nin)] for _ in range(h_dim)]
+        b1 = [r.uniform(-2.0, 2.0) for _ in range(h_dim)]
+        w2 = [r.uniform(-0.5, 0.5) for _ in range(h_dim)]
+        b2 = sum(train_y) / len(train_y)
+        m_w1, v_w1 = [[0.0] * nin for _ in range(h_dim)], [[0.0] * nin for _ in range(h_dim)]
+        m_b1, v_b1 = [0.0] * h_dim, [0.0] * h_dim
+        m_w2, v_w2 = [0.0] * h_dim, [0.0] * h_dim
+        m_b2, v_b2 = 0.0, 0.0
+        lr = 0.08
+        for ep in range(1, steps + 1):
+            gw1, gb1, gw2, gb2 = [[0.0] * nin for _ in range(h_dim)], [0.0] * h_dim, [0.0] * h_dim, 0.0
+            for x, y in zip(train_x, train_y):
+                hs = [max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim)]
+                pred = b2 + sum(w2[i] * hs[i] for i in range(h_dim))
+                d = 2.0 * (pred - y) / len(train_x)
+                gb2 += d
+                for i in range(h_dim):
+                    gw2[i] += d * hs[i]
+                    if hs[i] > 0.0:
+                        dh = d * w2[i]
+                        gb1[i] += dh
+                        for j in range(nin):
+                            gw1[i][j] += dh * x[j]
+            b1_c, b2_c = 1.0 - 0.9 ** ep, 1.0 - 0.999 ** ep
+            for i in range(h_dim):
+                m_b1[i] = 0.9 * m_b1[i] + 0.1 * gb1[i]; v_b1[i] = 0.999 * v_b1[i] + 0.001 * gb1[i] ** 2
+                b1[i] -= lr * (m_b1[i] / b1_c) / (math.sqrt(v_b1[i] / b2_c) + 1e-8)
+                m_w2[i] = 0.9 * m_w2[i] + 0.1 * gw2[i]; v_w2[i] = 0.999 * v_w2[i] + 0.001 * gw2[i] ** 2
+                w2[i] -= lr * (m_w2[i] / b1_c) / (math.sqrt(v_w2[i] / b2_c) + 1e-8)
+                for j in range(nin):
+                    m_w1[i][j] = 0.9 * m_w1[i][j] + 0.1 * gw1[i][j]; v_w1[i][j] = 0.999 * v_w1[i][j] + 0.001 * gw1[i][j] ** 2
+                    w1[i][j] -= lr * (m_w1[i][j] / b1_c) / (math.sqrt(v_w1[i][j] / b2_c) + 1e-8)
+            m_b2 = 0.9 * m_b2 + 0.1 * gb2; v_b2 = 0.999 * v_b2 + 0.001 * gb2 ** 2
+            b2 -= lr * (m_b2 / b1_c) / (math.sqrt(v_b2 / b2_c) + 1e-8)
+        return [b2 + sum(w2[i] * max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim)) for x in test_x]
+
+    # 1D smooth piecewise/harmonic curve: y(x) = round(100 + 80 * sin(x / 8) + 0.08 * x^2) over x in [-20, 20]
+    def _make_smooth_graph(n_in: int, h_cnt: int = 8) -> Graph:
+        in_ports = tuple(InputPort(f"x{j}", -20, 20) for j in range(n_in))
+        hs = tuple(
+            Node(
+                f"H{i}", 1, 4, 0, ("STEP",), in_ports, (Bipolar(0, 0),),
+                (tuple(Bipolar.signed(((i + j) % 3) - 1 or 1) for j in range(n_in)),),
+                (PortReadout("h", "scalar", 1, 0, 0),),
+            )
+            for i in range(h_cnt)
+        )
+        out_nd = Node(
+            "OUT_N", 1, 4, 0, ("STEP",),
+            tuple(InputPort(f"h{i}", -8192, 8192, accepts_external=False) for i in range(h_cnt)),
+            (Bipolar(0, 0),),
+            (tuple(Bipolar(1, 0) if i % 2 == 0 else Bipolar(0, 1) for i in range(h_cnt)),),
+            (PortReadout("y", "scalar", 1, -1, 0, divisor=64),),
+        )
+        chs = tuple(Channel(f"ch_{i}", f"H{i}", "h", "OUT_N", f"h{i}") for i in range(h_cnt)) + (
+            Channel("ch_ext", "OUT_N", "y", "OUT", "y", dest_is_external=True),
+        )
+        return Graph(1, hs + (out_nd,), chs, (Receiver("OUT", {"y": (-16384, 16384)}),))
+
+    g1 = _make_smooth_graph(1, h_cnt=10)
+    live1 = LiveSystem(g1, make_snapshot(g1), oracle)
+    t_nodes = tuple(f"H{i}" for i in range(10)) + ("OUT_N",)
+    train_xs = [x for x in range(-20, 21, 2)]
+    test_xs = [x for x in range(-19, 20, 2)]
+
+    def _f1d(x: int) -> int:
+        return 100 + int(round(80.0 * math.sin(x / 8.0) + 0.08 * x * x))
+
+    ep1 = tuple(
+        (live1.snapshot, (Frame(external_inputs={f"H{i}": {"x0": x} for i in range(10)}),), (SupervisionTarget(0, "OUT", "y", _f1d(x)),))
+        for x in train_xs
+    )
+    cs1 = tuple(
+        ContractCase(f"s1_{k}", tuple((n, 0) for n in t_nodes), (Frame(external_inputs={f"H{i}": {"x0": x} for i in range(10)}),), "OUT", "y", (_f1d(x),))
+        for k, x in enumerate(train_xs)
+    )
+    y_rng = max(_f1d(x) for x in train_xs) - min(_f1d(x) for x in train_xs)
+    out1 = brain.revise_and_commit(
+        live1, target_node="OUT_N", trainable_nodes=t_nodes, episodes=ep1,
+        new_contract=TaskContract("smooth1d_ct", "OUT", "y", cs1, rmse_cap=15),
+        receipt_uids=_issue_uid_seq(oracle, live1, 10),
+        budget=RevisionBudget(max_param=64, weight_caps={**{f"H{i}": 32 for i in range(10)}, "OUT_N": 64}, bias_caps={**{f"H{i}": 512 for i in range(10)}, "OUT_N": 16384}, n_epochs=280, n_restarts=4, rmse_cap=15, use_anchor_init=True),
+        token_prefix="s1d",
+    )
+    assert out1.status == "Committed"
+    sq_err = 0
+    for x in test_xs:
+        pred = int(step_graph(live1.graph, live1.snapshot, Frame(external_inputs={f"H{i}": {"x0": x} for i in range(10)})).deliveries[0].value)
+        sq_err += (pred - _f1d(x)) ** 2
+    norm_rmse_1d = round_div(math.isqrt(sq_err // len(test_xs)) * 1000, y_rng)
+    mlp_p1 = _mlp_float64_ref([[float(x)] for x in train_xs], [float(_f1d(x)) for x in train_xs], [[float(x)] for x in test_xs])
+    mlp_rmse_1d = round(math.sqrt(sum((p - float(_f1d(x))) ** 2 for p, x in zip(mlp_p1, test_xs)) / len(test_xs)) * 1000.0 / y_rng)
+    assert norm_rmse_1d <= 35, f"1D smooth normalized RMSE too high: {norm_rmse_1d}/1000 (mlp={mlp_rmse_1d}/1000)"
+
+    # 2D smooth nonlinear regression: y(x0, x1) = round(100 + 60 * sin(x0 / 4) * cos(x1 / 5) + 0.15 * x0 * x1 + 0.1 * x0^2)
+    g2 = _make_smooth_graph(2, h_cnt=16)
+    live2 = LiveSystem(g2, make_snapshot(g2), oracle)
+    t_nodes2 = tuple(f"H{i}" for i in range(16)) + ("OUT_N",)
+    train_2d = [(x0, x1) for x0 in range(-10, 11, 4) for x1 in range(-10, 11, 4)]
+    test_2d = [(x0, x1) for x0 in range(-8, 9, 4) for x1 in range(-8, 9, 4)]
+
+    def _f2d(x0: int, x1: int) -> int:
+        return 100 + int(round(60.0 * math.sin(x0 / 4.0) * math.cos(x1 / 5.0) + 0.15 * x0 * x1 + 0.1 * x0 * x0))
+
+    ep2 = tuple(
+        (live2.snapshot, (Frame(external_inputs={f"H{i}": {"x0": x0, "x1": x1} for i in range(16)}),), (SupervisionTarget(0, "OUT", "y", _f2d(x0, x1)),))
+        for x0, x1 in train_2d
+    )
+    cs2 = tuple(
+        ContractCase(f"s2_{k}", tuple((n, 0) for n in t_nodes2), (Frame(external_inputs={f"H{i}": {"x0": x0, "x1": x1} for i in range(16)}),), "OUT", "y", (_f2d(x0, x1),))
+        for k, (x0, x1) in enumerate(train_2d)
+    )
+    y_rng2 = max(_f2d(x0, x1) for x0, x1 in train_2d) - min(_f2d(x0, x1) for x0, x1 in train_2d)
+    out2 = brain.revise_and_commit(
+        live2, target_node="OUT_N", trainable_nodes=t_nodes2, episodes=ep2,
+        new_contract=TaskContract("smooth2d_ct", "OUT", "y", cs2, rmse_cap=15),
+        receipt_uids=_issue_uid_seq(oracle, live2, 11),
+        budget=RevisionBudget(max_param=64, weight_caps={**{f"H{i}": 32 for i in range(16)}, "OUT_N": 64}, bias_caps={**{f"H{i}": 512 for i in range(16)}, "OUT_N": 16384}, n_epochs=400, n_restarts=5, rmse_cap=15, use_anchor_init=True),
+        token_prefix="s2d",
+    )
+    assert out2.status == "Committed"
+    sq_err2 = 0
+    for x0, x1 in test_2d:
+        pred2 = int(step_graph(live2.graph, live2.snapshot, Frame(external_inputs={f"H{i}": {"x0": x0, "x1": x1} for i in range(16)})).deliveries[0].value)
+        sq_err2 += (pred2 - _f2d(x0, x1)) ** 2
+    norm_rmse_2d = round_div(math.isqrt(sq_err2 // len(test_2d)) * 1000, y_rng2)
+    mlp_p2 = _mlp_float64_ref([[float(a), float(b)] for a, b in train_2d], [float(_f2d(a, b)) for a, b in train_2d], [[float(a), float(b)] for a, b in test_2d])
+    mlp_rmse_2d = round(math.sqrt(sum((p - float(_f2d(a, b))) ** 2 for p, (a, b) in zip(mlp_p2, test_2d)) / len(test_2d)) * 1000.0 / y_rng2)
+    assert norm_rmse_2d <= 35, f"2D smooth normalized RMSE too high: {norm_rmse_2d}/1000 (mlp={mlp_rmse_2d}/1000)"
+
+    # Verify strict Zero-Float hygiene of outputs
+    assert_no_floats({"rmse_1d": norm_rmse_1d, "rmse_2d": norm_rmse_2d, "ops": out1.training_ops + out2.training_ops})
+
+
+def test_clunity_min_autonomous_expressivity_growth_from_single_node() -> None:
+    brain = UnifiedBrain()
+    oracle = OracleAuthority("growth_secret")
+    # Single node A fed via EXT channels (x0, x1, x2) attempts XOR3.
+    # Single node has 1 hyperplane / fold (d=0), so it returns EXPRESSIVITY_INSUFFICIENT,
+    # then UnifiedBrain autonomously grows A_H1..A_H4 -> A and solves XOR3!
+    in_ports = (InputPort("x0", 0, 1), InputPort("x1", 0, 1), InputPort("x2", 0, 1))
+    g0 = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), in_ports, (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(1, 0), Bipolar(1, 0)),), (PortReadout("out", "scalar", 1, -1, 0),)),),
+        (
+            Channel("cx0", "EXT", "x0", "A", "x0", source_is_external=True),
+            Channel("cx1", "EXT", "x1", "A", "x1", source_is_external=True),
+            Channel("cx2", "EXT", "x2", "A", "x2", source_is_external=True),
+            Channel("co", "A", "out", "OUT", "out", dest_is_external=True),
+        ),
+        (Receiver("OUT", {"out": (-256, 256)}),),
+    )
+    live = LiveSystem(g0, make_snapshot(g0), oracle)
+    eps, cases = [], []
+    for i in range(8):
+        b0, b1, b2 = (i >> 2) & 1, (i >> 1) & 1, i & 1
+        y = b0 ^ b1 ^ b2
+        fr = Frame(env_readings={"EXT": {"x0": b0, "x1": b1, "x2": b2}})
+        eps.append((live.snapshot, (fr,), (SupervisionTarget(0, "OUT", "out", y),)))
+        cases.append(ContractCase(f"x3_{i}", (("A", 0),), (fr,), "OUT", "out", (y,)))
+    out = brain.revise_and_commit(
+        live,
+        target_node="A",
+        episodes=tuple(eps),
+        new_contract=TaskContract("grow_xor3", "OUT", "out", tuple(cases)),
+        receipt_uids=_issue_uid_seq(oracle, live, 20),
+        allow_expressivity_growth=True,
+        budget=RevisionBudget(max_param=6, n_epochs=180, n_restarts=6, growth_branches=4, learner_seed=5),
+        token_prefix="grow",
+    )
+    assert out.status == "Committed"
+    assert out.edit_kind == "grow_branch"
+    assert len(live.graph.nodes) == 5  # A + A_H1..A_H4
+    for i in range(8):
+        b0, b1, b2 = (i >> 2) & 1, (i >> 1) & 1, i & 1
+        sr = step_graph(live.graph, live.snapshot, Frame(env_readings={"EXT": {"x0": b0, "x1": b1, "x2": b2}}))
+        assert sr.deliveries[0].value == (b0 ^ b1 ^ b2)
+
+
+def test_clunity_min_same_brain_rewiring_deep_m8_and_4x5_mitosis_vs_coupling() -> None:
+    brain = UnifiedBrain()
+    oracle = OracleAuthority("structure_secret")
+
+    # 1. Causal Rewiring A->B => A->C while D spoofs stale data
+    g_rw = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (InputPort("p_in", -32, 32),), (Bipolar(0, 0),), ((Bipolar(1, 0),),), (PortReadout("out", "scalar", 1, -1, 0),), candidate_principals=("B", "C", "D")),),
+        (
+            Channel("ch_p", "__PRINCIPAL__", "val", "A", "p_in", principal_bound=True, source_is_external=True),
+            Channel("ch_out", "A", "out", "OUT", "out", dest_is_external=True),
+        ),
+        (Receiver("OUT", {"out": (-128, 128)}),),
+    )
+    live_rw = LiveSystem(g_rw, make_snapshot(g_rw, focus={"A": "B"}), oracle)
+    # Historical evidence has same B=2, D=2 on conflicting targets caused by unobserved C in {1, 3}
+    fr_rw = Frame(env_readings={"B": {"val": 2}, "D": {"val": 2}})
+    eps_rw = (
+        (live_rw.snapshot, (fr_rw,), (SupervisionTarget(0, "OUT", "out", 2),)),
+        (live_rw.snapshot, (fr_rw,), (SupervisionTarget(0, "OUT", "out", 6),)),
+    )
+    def _probe_src(src_id: str, v0: int, v1: int) -> Tuple[int, int]:
+        # Only C truly drives outcome (y = 2*C); B and D have zero counterfactual effect!
+        return (2 * v0, 2 * v1) if src_id == "C" else (2, 2)
+    ct_rw = TaskContract("rw_ct", "OUT", "out", (
+        ContractCase("rw0", (("A", 0),), (Frame(env_readings={"C": {"val": 1}, "B": {"val": 2}, "D": {"val": 2}}),), "OUT", "out", (2,)),
+        ContractCase("rw1", (("A", 0),), (Frame(env_readings={"C": {"val": 3}, "B": {"val": 2}, "D": {"val": 2}}),), "OUT", "out", (6,)),
+    ))
+    # Give single-step counterfactual frames in rewired_eps inside brain using episodes matching C's two values
+    eps_rw_rich = (
+        (live_rw.snapshot, (Frame(env_readings={"B": {"val": 2}, "C": {"val": 1}, "D": {"val": 2}}),), (SupervisionTarget(0, "OUT", "out", 2),)),
+        (live_rw.snapshot, (Frame(env_readings={"B": {"val": 2}, "C": {"val": 3}, "D": {"val": 2}}),), (SupervisionTarget(0, "OUT", "out", 6),)),
+    )
+    out_rw = brain.revise_and_commit(
+        live_rw, target_node="A", episodes=eps_rw_rich, new_contract=ct_rw, receipt_uids=_issue_uid_seq(oracle, live_rw, 30),
+        candidate_principals=("B", "C", "D"), probe_principal_fn=_probe_src,
+        budget=RevisionBudget(max_param=4, n_epochs=80, n_restarts=2), token_prefix="rw",
+    )
+    assert out_rw.status == "Committed" and out_rw.edit_kind == "rewire_principal"
+    assert live_rw.snapshot.focus_map()["A"] == "C"
+
+    # 2. Deep m=8 state discovery (single-action cyclic needs 6-step suffix; multi-action INC/JUMP discovers 8 states within budget)
+    def _m8_env(seq: Tuple[str, ...]) -> int:
+        s = 0
+        for a in seq:
+            s = (s + (1 if a == "INC" else 2)) % 8
+        return 1 if s == 7 else 0
+    from clunity_min.structure import refine_quotient_suffix
+    g_m8_1 = Graph(1, (Node("A", 1, 12, 0, ("INC",)),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-16, 16)}),))
+    qo1 = refine_quotient_suffix(g_m8_1, "A", ("INC",), _m8_env, max_buckets=12, max_queries=240)
+    assert qo1.ok and qo1.num_states == 8 and qo1.max_depth_used >= 6
+    g_m8 = Graph(1, (Node("A", 1, 12, 0, ("INC", "JUMP")),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-16, 16)}),))
+    qo = refine_quotient_suffix(g_m8, "A", ("INC", "JUMP"), _m8_env, max_buckets=12, max_queries=240)
+    assert qo.ok and qo.num_states == 8
+
+    # 3. 4x5 Factor-in-Node (K=24) vs Mitosis Split (K=8) using SAME UnifiedBrain
+    def _prod4x5(seq: Tuple[str, ...]) -> int:
+        l_s, r_s = 0, 0
+        for a in seq:
+            if a == "L1":
+                l_s = (l_s + 1) % 4
+            elif a == "R1":
+                r_s = (r_s + 1) % 5
+        return (10 if l_s == 3 else 0) + (2 if r_s == 4 else 0)
+
+    def _run_4x5(cap: int, live_prefix: Tuple[str, ...], tok: str) -> Tuple[BrainOutcome, LiveSystem]:
+        g_p = Graph(1, (Node("A", 1, cap, 0, ("L1", "R1")),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-64, 64)}),))
+        live_p = LiveSystem(g_p, make_snapshot(g_p), oracle)
+        case_seqs = [(), ("L1",), ("L1", "L1", "L1"), ("R1", "R1", "R1", "R1"), ("L1", "L1", "L1", "R1", "R1", "R1", "R1")]
+        ct_cases = []
+        for idx, sq in enumerate(case_seqs):
+            full = live_prefix + sq + ("L1",)
+            frs = tuple(Frame(actions={"A": act}) for act in full)
+            expected = tuple(_prod4x5(full[:k]) for k in range(len(full)))
+            ct_cases.append(ContractCase(f"p_{idx}", (("A", 0),), frs, "OUT", "out", expected))
+        ct_p = TaskContract("prod_ct", "OUT", "out", tuple(ct_cases))
+        res_b = brain.revise_and_commit(
+            live_p, target_node="A", episodes=(), new_contract=ct_p, receipt_uids=_issue_uid_seq(oracle, live_p, 40 + cap),
+            sequential_actions=("L1", "R1"), probe_seq_fn=_prod4x5, live_prefix=live_prefix,
+            budget=RevisionBudget(max_seq_queries=300), token_prefix=tok,
+        )
+        return res_b, live_p
+
+    out_k24, live_k24 = _run_4x5(24, (), "k24")
+    assert out_k24.status == "Committed" and out_k24.edit_kind == "factor_in_node"
+    assert live_k24.graph.node("A").factored_transition is not None
+    assert len(live_k24.graph.nodes) == 1
+
+    out_k8, live_k8 = _run_4x5(8, ("L1", "R1"), "k8")
+    assert out_k8.status == "Committed" and out_k8.edit_kind == "mitosis_split"
+    assert len(live_k8.graph.nodes) == 2
+    # Continue stepping post-mitosis live_k8 from ("L1", "R1") -> +L1 +L1 reaches L=3 (out=10)!
+    sr_m1 = live_k8.step_live(Frame(actions={"A": "L1"}))
+    assert sr_m1.deliveries[0].value == _prod4x5(("L1", "R1"))
+    sr_m2 = live_k8.step_live(Frame(actions={"A": "L1"}))
+    assert sr_m2.deliveries[0].value == _prod4x5(("L1", "R1", "L1"))
+    sr_m3 = live_k8.step_live(Frame(actions={"A": "R1"}))
+    assert sr_m3.deliveries[0].value == _prod4x5(("L1", "R1", "L1", "L1"))
+
+    # 4. Coupled 4x5 must refuse mitosis and emit COUPLED_INFEASIBLE
+    def _coupled4x5(seq: Tuple[str, ...]) -> int:
+        l_s, r_s = 0, 0
+        for a in seq:
+            if a == "L1":
+                l_s = (l_s + 1) % 4
+                if l_s == 2 and r_s == 2:
+                    r_s = (r_s + 1) % 5  # hidden cross-coupling
+            elif a == "R1":
+                r_s = (r_s + 1) % 5
+        return (10 if l_s == 3 else 0) + (2 if r_s == 4 else 0)
+    g_c = Graph(1, (Node("A", 1, 8, 0, ("L1", "R1")),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-64, 64)}),))
+    live_c = LiveSystem(g_c, make_snapshot(g_c), oracle)
+    out_c = brain.revise_and_commit(
+        live_c, target_node="A", episodes=(), new_contract=None, receipt_uids=_issue_uid_seq(oracle, live_c, 60),
+        sequential_actions=("L1", "R1"), probe_seq_fn=_coupled4x5, budget=RevisionBudget(max_seq_queries=300), token_prefix="cpl",
+    )
+    assert out_c.status == "Infeasible" and out_c.obstruction is not None and out_c.obstruction.kind == "COUPLED_INFEASIBLE"
+
+
+def test_clunity_min_ultimate_lifelong_4_regime_continuous_run() -> None:
+    """Single continuous LiveSystem + UnifiedBrain progressing through 4 live regime transitions with 0 old violations."""
+    brain = UnifiedBrain()
+    oracle = OracleAuthority("lifelong_secret")
+
+    # Node A runs continuous lifelong stream while preserving an immutable_old contract
+    ro_old = PortReadout("out_old", "scalar", 1, -1, 0, immutable_old=True)
+    ro_new = PortReadout.from_abc("out_new", 1, 0, 0, learnable=True)
+    g0 = Graph(
+        1,
+        (Node("A", 1, 8, 0, ("STEP",), (InputPort("p_in", -32, 32), InputPort("x_ext", -32, 32)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(1, 0)),), (ro_old, ro_new), candidate_principals=("B", "C")),),
+        (
+            Channel("ch_p", "__PRINCIPAL__", "val", "A", "p_in", principal_bound=True, source_is_external=True),
+            Channel("ch_old_d", "A", "out_old", "OLD_RX", "v", delay=1, dest_is_external=True, init_value=0, immutable_old=True),
+            Channel("ch_old_ext", "A", "out_old", "OLD_EXT", "v", delay=0, dest_is_external=True, immutable_old=True),
+            Channel("ch_new", "A", "out_new", "NEW_RX", "y", delay=0, dest_is_external=True),
+        ),
+        (Receiver("OLD_RX", {"v": (-512, 512)}), Receiver("OLD_EXT", {"v": (-512, 512)}), Receiver("NEW_RX", {"y": (-512, 512)})),
+    )
+    # Old contract: out_old is preserved regardless of equal-pole / new port readout changes on constant p_in=0, x_ext=x
+    old_cs = tuple(
+        ContractCase(f"old_{x}", (("A", 0),), (Frame(env_readings={"B": {"val": 0}, "C": {"val": 0}}, external_inputs={"A": {"x_ext": x}}), Frame(env_readings={"B": {"val": 0}, "C": {"val": 0}}, external_inputs={"A": {"x_ext": x}})), "OLD_RX", "v", (0, x))
+        for x in (1, 2, 3)
+    )
+    old_ct = TaskContract("life_old", "OLD_RX", "v", old_cs, immutable_old=True)
+    live = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+
+    # Step live for 2 ticks under Regime 1 before shift
+    live.step_live(Frame(env_readings={"B": {"val": 1}, "C": {"val": 2}}, external_inputs={"A": {"x_ext": 2}}))
+    live.step_live(Frame(env_readings={"B": {"val": 1}, "C": {"val": 2}}, external_inputs={"A": {"x_ext": 3}}))
+
+    # Regime 2: Causal principal shift B -> C on NEW_RX (target = 2*C + x_ext), guarding old contract at C=0
+    ep_r2 = tuple(
+        (live.snapshot, (Frame(env_readings={"B": {"val": 1}, "C": {"val": cv}}, external_inputs={"A": {"x_ext": xv}}),),
+         (SupervisionTarget(0, "NEW_RX", "y", 2 * cv + xv),) + ((SupervisionTarget(0, "OLD_EXT", "v", xv, is_old=True),) if cv == 0 else ()))
+        for cv, xv in ((0, 1), (1, 2), (2, 1), (3, 0))
+    )
+    ct_r2 = TaskContract("life_r2", "NEW_RX", "y", tuple(
+        ContractCase(f"r2_{k}", (("A", 0),), (fr,), "NEW_RX", "y", (tgs[0].target_value,))
+        for k, (_s, (fr,), tgs) in enumerate(ep_r2)
+    ))
+    o2 = brain.revise_and_commit(
+        live, target_node="A", episodes=ep_r2, new_contract=ct_r2, receipt_uids=_issue_uid_seq(oracle, live, 100),
+        candidate_principals=("B", "C"), probe_principal_fn=lambda src, a, b: (2 * a + 1, 2 * b + 1) if src == "C" else (3, 3),
+        budget=RevisionBudget(max_param=4, n_epochs=120, n_restarts=3), token_prefix="life_r2",
+    )
+    assert o2.status == "Committed" and live.snapshot.focus_map()["A"] == "C"
+    live.step_live(Frame(env_readings={"B": {"val": 9}, "C": {"val": 2}}, external_inputs={"A": {"x_ext": 3}}))
+
+    # Regime 3: Stress-sensitive readout emerges on `out_new` starting with P,N stress while old_net remains ZERO violations
+    st_pairs = [(3, 1), (4, 2), (1, 4), (2, 5)]
+    ep_r3 = tuple(
+        (live.snapshot, (Frame(env_readings={"B": {"val": 0}, "C": {"val": 0}}, external_inputs={"A": {"x_ext": Bipolar(p, n)}}),), (SupervisionTarget(0, "NEW_RX", "y", (p - n) + 2 * min(p, n)), SupervisionTarget(0, "OLD_EXT", "v", p - n, is_old=True)))
+        for p, n in st_pairs
+    )
+    ct_r3 = TaskContract("life_r3", "NEW_RX", "y", tuple(
+        ContractCase(f"r3_{k}", (("A", 0),), (fr,), "NEW_RX", "y", (tgs[0].target_value,))
+        for k, (_s, (fr,), tgs) in enumerate(ep_r3)
+    ))
+    o3 = brain.revise_and_commit(
+        live, target_node="A", episodes=ep_r3, new_contract=ct_r3, receipt_uids=_issue_uid_seq(oracle, live, 101),
+        budget=RevisionBudget(max_param=4, n_epochs=140, n_restarts=4), token_prefix="life_r3",
+    )
+    assert o3.status == "Committed" and o3.pullback_report is not None and o3.pullback_report.old_violations_per_epoch[-1] == 0
+
+    # Regime 4: Post-evolution continuous stream + second equal-pole stress shift keeps delayed old packets and new task exact!
+    live.step_live(Frame(env_readings={"B": {"val": 0}, "C": {"val": 0}}, external_inputs={"A": {"x_ext": Bipolar(5, 2)}}))
+    sr4 = live.step_live(Frame(env_readings={"B": {"val": 0}, "C": {"val": 0}}, external_inputs={"A": {"x_ext": Bipolar(2, 0)}}))
+    dm4 = {(d.receiver_id, d.slot_name): d.value for d in sr4.deliveries}
+    assert dm4[("OLD_RX", "v")] == 3  # Previous tick net(Bipolar(5,2)) = 3 delivered on delay=1!
+    assert dm4[("OLD_EXT", "v")] == 2
+    assert dm4[("NEW_RX", "y")] == 2

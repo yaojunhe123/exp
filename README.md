@@ -1,3 +1,26 @@
+# CLUnity Minimal Unified Architecture (`clunity_min/`) & Reference Benchmarks
+
+> **Latest (`clunity_min/`)**: Compressed the legacy 11,193-line v2 + native learner split into a **6-module, 2,329-line zero-float, zero-mode-switch unified engine** (`clunity_min/{__init__,model,kernel,gate,structure,brain}.py`) with homogeneous single-formula nodes, per-port learnable unique-decomposition readouts $u = \alpha_+ e_+ + \alpha_- e_- + \alpha_\tau \tau,\; y = u // D$, unified `P == N` midpoint adjoints, ONE horizon-normalized optimizer, exact $\Delta p = \Delta n$ equal-pole nullspace invariance, atomic 4-gate `check_and_commit`, causal rewiring, adaptive `/~` quotient & `×` product/mitosis, and autonomous expressivity branch growth. Verified **`81 passed in 94.44s`** and **deterministic (`PYTHONHASHSEED=0` == `42`)** across fresh unseen seeds `9000..9509`.
+
+## Unified `clunity_min/` Architecture & Benchmark (`9000..9509`)
+
+- **Codebase Compression & Hygiene**: `11,193` legacy lines -> **`2,329` lines (`< 2,400`, `4.806×`)**, `0` float constants, `0` `float` identifiers, `0` mode/stage dispatchers (`assert_no_floats` clean).
+- **Modules (`clunity_min/`)**: `model.py` (`Bipolar`, `PortReadout.from_abc`, `FactoredTransition`, `Node`, `Graph`, `LiveSystem` specs), `kernel.py` (`step_graph`, unified `_forward_backward_compiled` with `P==N` midpoint adjoint, `align_gauges`, `prune_dead_nodes`, `detect_same_visible_conflict`, single `run_pullback_revision`), `gate.py` (4-gate atomic `check_and_commit` & drain), `structure.py` (`diagnose_and_rewire_principal`, shared `_discover_orbit` for `refine_quotient_suffix` & `discover_product_and_mitosis`, `grow_expressivity_branches`), `brain.py` (zero-mode `UnifiedBrain.revise_and_commit`).
+- **20-Seed Unseen Benchmark Results (`experiments/run_clunity_min_benchmark.py --seeds 20 --workers 16`)**:
+  - **Learnable Port Readouts**: Stress from `c=0` **`20/20`**, identifiability control (`tau=0 -> alpha_tau=0`) **`20/20`**, single-node `XOR2`/`XNOR2` **`18/20`**, autonomous `grow_branch` `XOR3`/`XNOR3` **`20/20`**.
+  - **Equal-Pole Nullspace Invariance**: **`20/20`** solved with **`20/20` zero old-task violations at every epoch** and exact delay=1 drain continuity.
+  - **Smooth Continuous Regression (Single Optimizer vs External Float64 MLP)**:
+    - 1D Smooth (`H=10`): **`20/20`**, median RMSE **`12/1000`** (`R² = 998‰`) vs `Float64_MLP_Ref` `22/1000`.
+    - 2D Smooth (`H=16`): **`20/20`**, median RMSE **`23/1000`** (`R² = 989‰`) vs `Float64_MLP_Ref` `38/1000`.
+  - **Structural Evolution**: Causal principal rewiring **`20/20`**, deep `m=8` suffix discovery **`20/20`** (`17` median queries), `4×5` `K=24` `factor_in_node` **`20/20`**, `4×5` `K=8` `mitosis_split` **`20/20`**, coupled `K=8` `COUPLED_INFEASIBLE` **`20/20`**.
+  - **Lifelong 4-Regime Continuous Stream**: **`10/10`** solved across baseline -> causal rewire -> stress readout -> delay=1 drain with 0 old violations.
+- **Verified `clunity_min/` Artifacts (`tests`: `81 passed`, `PYTHONHASHSEED=0 == 42` deterministic `MATCH=True`)**:
+  - `results/clunity_min_unified_deterministic_metrics.json` SHA-256: `2903BD3147229899FD5B5C9DEA59B878412B86F8EE366D4B4C4492381902D21C` (`FLOATS=0`)
+  - `results/clunity_min_unified_runtime_profile.json` SHA-256: `19F5A45EA055FC044C764243E93C86230AA28BB70FAAA908197DB6EEE9B3E17E` (`FLOATS=0`)
+  - `results/clunity_min_unified_replay_sample.json` SHA-256: `8B02468396B617224FB40438CFFEE2020ED0AC48A1565348CA70BA6BBE6DFA6E` (`FLOATS=0`)
+
+---
+
 # CLUnity Reference Implementation v1 & Hardened Benchmark Suite 1 (Rev-2)
 
 Deterministic, zero-float pure-integer reference implementation of the CLUnity 5-primitive architecture (`⊗`, `+`, `π`, `×`, `/~`), hardened 4-gate `check_and_commit` engine, blind diagnosis, and zero-cheat black-box Benchmark Suite 1.
@@ -25,7 +48,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `run_native_phase2.py`
   - `run_native_phase3_backprop.py`
   - `run_native_phase3_1_continuous.py`
+  - `run_clunity_min_benchmark.py`
 - `tests/`
+  - `test_clunity_min_unified.py` (8 tests: AST zero-float/zero-mode/`2,329 < 2,400` budget, 512 interior central-diff & `P==N` midpoint adjoint, learnable `c=0` stress + identifiability + `XOR2` + 2-layer ReLU `XOR3`, equal-pole nullspace 0-violation invariance, 1D/2D smooth continuous vs Float64 MLP, autonomous branch growth `XOR3`, unified brain causal rewire / deep `m=8` / `4×5` `K=24` vs `K=8` mitosis vs coupled infeasible, and lifelong 4-regime continuous stream)
   - `test_clunity_ref_v1_acceptance.py` (23 tests)
   - `test_clunity_ref_v2_acceptance.py` (8 tests: Appendix fixture, shared principal, SwitchPrincipal vs RebindDelivery, channel-id drain, mutual cycles, 3-part resume, v1->v2 migration, v2 red-team)
   - `test_benchmark_suite1_zero_cheat.py` (5 tests)
@@ -90,7 +115,7 @@ python -B experiments/run_native_phase3_1_continuous.py --workers 16
 
 ### Verified Artifacts
 
-- `tests`: `73 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 + `6` Native Phase 3 bipolar-backprop + `6` Native Phase 3.1 continuous-fitting tests)
+- `tests`: `81 passed` (`8` unified `clunity_min` + `23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 + `6` Native Phase 3 bipolar-backprop + `6` Native Phase 3.1 continuous-fitting tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
