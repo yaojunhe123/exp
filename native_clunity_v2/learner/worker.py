@@ -44,6 +44,14 @@ from native_clunity_v2.learner.r2_causal_revision import (
     try_r2_input_condition_split_v2,
     try_r2_sequential_revision_v2,
 )
+from native_clunity_v2.learner.r2_deep_suffix import (
+    compile_flat_gp_from_discovery,
+    discover_automaton_common_suffix,
+)
+from native_clunity_v2.learner.r3_online_factor import (
+    discover_and_certify_product_factors,
+    recover_compatible_live_states,
+)
 
 
 def _assert_zero_leak_imports() -> None:
@@ -1005,6 +1013,317 @@ def _solve_relational_principal_task(
     return best_gp, snap_fin, tel, ("CONVERGED" if best_err == 0 else "RESIDUAL_REMAINS")
 
 
+def _run_deep_suffix_seq_worker(init: Mapping[str, Any]) -> int:
+    """Generic adaptive common-suffix sequential learner (Zero L*/RPNI)."""
+    pub = init["public_spec"]
+    actions = tuple(str(a) for a in pub["actions"])
+    alpha = tuple(a for a in actions if a != "READ")
+    out_min = int(pub["output_min"])
+    out_max = int(pub["output_max"])
+    max_queries = int(pub["max_queries"])
+    max_ep_len = int(pub["max_episode_len"])
+    max_buckets = int(init["max_buckets"])
+    raw_msl = init.get("max_suffix_len")
+    max_suffix_len = None if raw_msl is None else int(raw_msl)
+    learner_seed = int(init.get("learner_seed", 1))
+
+    ep_cache: Dict[Tuple[str, ...], Tuple[int, ...]] = {}
+    queries_remaining = max_queries
+
+    def query_seq(seq: Tuple[str, ...]) -> Optional[Tuple[int, ...]]:
+        nonlocal queries_remaining
+        if seq in ep_cache:
+            return ep_cache[seq]
+        if queries_remaining <= 0 or len(seq) + 1 > max_ep_len:
+            return None
+        steps = [{"action": sym, "inputs": {}, "principal": None} for sym in list(seq) + ["READ"]]
+        sys.stdout.write(json.dumps({"cmd": "query", "steps": steps}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        resp = json.loads(sys.stdin.readline())
+        queries_remaining = int(resp.get("queries_remaining", queries_remaining - 1))
+        if not resp.get("ok"):
+            return None
+        outs = tuple(int(v) for v in resp["outputs"])
+        ep_cache[seq] = outs
+        return outs
+
+    base_gp = _build_initial_gp_v2(
+        actions=actions,
+        port_specs=(),
+        cand_rels=(),
+        reg_recs=(),
+        out_min=out_min,
+        out_max=out_max,
+        num_buckets=1,
+        capacity_limit=max_buckets,
+    )
+    disc = discover_automaton_common_suffix(
+        alpha,
+        query_seq,
+        max_states=max_buckets,
+        max_ep_len=max_ep_len,
+        max_suffix_len=max_suffix_len,
+        rng_seed=learner_seed,
+    )
+    gp = compile_flat_gp_from_discovery(
+        disc,
+        base_gp=base_gp,
+        capacity_limit=max_buckets,
+        out_min=out_min,
+        out_max=out_max,
+        include_read_action=("READ" in actions),
+    )
+    snap_fin = make_initial_snapshot_v2(gp, {"N0": None})
+    status = "CONVERGED" if (not disc.exhausted_budget and not disc.capacity_wall_hit) else "BUDGET_OR_CAP_LIMITED"
+    submit_msg = {
+        "cmd": "submit",
+        "program_json": gp.to_json(),
+        "snapshot_json": snap_fin.to_json(),
+        "status": status,
+        "telemetry": {
+            "capacity_wall_hit": 1 if disc.capacity_wall_hit else 0,
+            "edge_reassign_count": 0,
+            "max_witness_suffix_depth": disc.max_witness_suffix_depth,
+            "merge_count": 0,
+            "nonzero_stress_practice_steps": 0,
+            "principal_switch_count": 0,
+            "reported_search_ops": disc.search_ops,
+            "resplit_after_merge_count": 0,
+            "split_count": max(0, disc.num_states - 1),
+            "unknown_count": disc.unknown_count,
+            "witness_count": len(disc.witness_suffixes),
+        },
+    }
+    sys.stdout.write(json.dumps(submit_msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _run_online_product_mitosis_worker(init: Mapping[str, Any]) -> int:
+    """Interactive online sequential product factorization (x), cross-intervention & mitosis hot-handoff worker."""
+    gp = GraphProgramV2.from_json(init["initial_program_json"])
+    snap = LiveSnapshotV2.from_json(init["initial_snapshot_json"])
+    max_buckets = int(init["max_buckets"])
+    allow_product_factor = int(init.get("allow_product_factor", 1)) != 0
+    allow_mitosis = int(init.get("allow_mitosis", 1)) != 0
+    max_queries = int(init.get("max_queries", 220))
+    max_ep_len = int(init.get("max_ep_len", 24))
+    learner_seed = int(init.get("learner_seed", 1))
+
+    prog0 = gp.node_program("N0")
+    alpha = tuple(a for a in prog0.actions if a != "READ")
+    queries_used = 0
+    symbols_used = 0
+    ep_cache: Dict[Tuple[str, ...], Tuple[int, ...]] = {}
+    probe_receipt_uids: List[str] = []
+
+    def query_seq(seq: Tuple[str, ...]) -> Optional[Tuple[int, ...]]:
+        nonlocal queries_used, symbols_used
+        if seq in ep_cache:
+            return ep_cache[seq]
+        if queries_used >= max_queries or len(seq) + 1 > max_ep_len:
+            return None
+        req = {"cmd": "probe_seq", "seq": list(seq)}
+        sys.stdout.write(json.dumps(req, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        resp = json.loads(sys.stdin.readline())
+        queries_used = max(queries_used, int(resp.get("queries_used", queries_used)))
+        symbols_used = max(symbols_used, int(resp.get("symbols_used", symbols_used)))
+        if not resp.get("ok"):
+            return None
+        outs = tuple(int(v) for v in resp["outputs"])
+        ep_cache[seq] = outs
+        if resp.get("receipt_uid"):
+            probe_receipt_uids.append(str(resp["receipt_uid"]))
+        return outs
+
+    def query_counts() -> Tuple[int, int]:
+        return queries_used, symbols_used
+
+    live_history: List[Tuple[str, int]] = []
+    live_receipt_uids: List[str] = []
+
+    discovery_ran = False
+    cand_gp: Optional[GraphProgramV2] = None
+    cand_focus: Dict[str, Optional[str]] = {"N0": None}
+    factor_cert_meta: Dict[str, Any] = {}
+    capacity_wall_witness: Dict[str, Any] = {}
+    coupling_witness: Dict[str, Any] = {}
+    outcome_status = "PENDING"
+    committed = False
+    coupling_detected = 0
+    mitosis_triggered = 0
+    uses_factored = 0
+    queries_at_disc = 0
+    symbols_at_disc = 0
+    joint_states_at_disc = 0
+    ci_passed = 0
+    ci_total = 0
+    search_ops = 0
+    unknown_count = 0
+    handoff_wait_unknown = 0
+    max_witness_depth = 0
+    last_reason = "NOT_READY"
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        msg = json.loads(line)
+        if msg.get("cmd") == "done":
+            break
+        if msg.get("cmd") != "live_tick":
+            continue
+
+        act_t = str(msg["action"])
+        obs_y = int(msg["observed_out"])
+        rcpt_uid = str(msg["receipt_uid"])
+        live_history.append((act_t, obs_y))
+        live_receipt_uids.append(rcpt_uid)
+
+        if not discovery_ran:
+            discovery_ran = True
+            if allow_product_factor:
+                out_f = discover_and_certify_product_factors(
+                    alpha,
+                    query_seq,
+                    base_gp=gp,
+                    node_capacity=max_buckets,
+                    max_ep_len=max_ep_len,
+                    allow_mitosis=allow_mitosis,
+                    query_counter_fn=query_counts,
+                    rng_seed=learner_seed,
+                )
+                search_ops += out_f.search_ops
+                outcome_status = out_f.status
+                factor_cert_meta = out_f.factor_cert_meta
+                capacity_wall_witness = out_f.capacity_wall_witness
+                coupling_witness = out_f.coupling_witness
+                queries_at_disc = out_f.queries_at_factor_discovery
+                symbols_at_disc = out_f.symbols_at_factor_discovery
+                joint_states_at_disc = out_f.joint_states_explored_at_factor_discovery
+                ci_passed = out_f.cross_intervention_checks_passed
+                ci_total = out_f.cross_intervention_checks_total
+                if out_f.status == "COUPLING_DETECTED":
+                    coupling_detected = 1
+                    unknown_count += 1
+                    last_reason = "COUPLING_DETECTED"
+                elif out_f.status in ("UNKNOWN_INCOMPLETE_CROSS_INTERVENTION", "NO_BIPARTITION", "CAPACITY_WALL_NO_MITOSIS"):
+                    unknown_count += 1
+                    last_reason = out_f.status
+                elif out_f.candidate_gp is not None:
+                    cand_gp = out_f.candidate_gp
+                    cand_focus = dict(out_f.proposed_focus)
+                    uses_factored = 1 if out_f.uses_factored_transition else 0
+                    last_reason = "CANDIDATE_READY"
+            else:
+                disc = discover_automaton_common_suffix(
+                    alpha,
+                    query_seq,
+                    max_states=max_buckets,
+                    max_ep_len=max_ep_len,
+                    max_suffix_len=None,
+                    rng_seed=learner_seed,
+                )
+                search_ops += disc.search_ops
+                max_witness_depth = disc.max_witness_suffix_depth
+                queries_at_disc = queries_used
+                symbols_at_disc = symbols_used
+                joint_states_at_disc = disc.num_states
+                if disc.capacity_wall_hit:
+                    outcome_status = "CAPACITY_WALL_FLAT"
+                    capacity_wall_witness = {
+                        "node_capacity": max_buckets,
+                        "prefixes": [list(p) for p in disc.capacity_wall_prefixes],
+                        "witnesses": [[ia, ib, list(w), ya, yb] for ia, ib, w, ya, yb in disc.capacity_wall_witnesses],
+                    }
+                    unknown_count += 1
+                    last_reason = "CAPACITY_WALL_FLAT"
+                elif disc.exhausted_budget:
+                    outcome_status = "UNKNOWN_BUDGET_LIMITED"
+                    unknown_count += 1
+                    last_reason = "UNKNOWN_BUDGET_LIMITED"
+                else:
+                    outcome_status = "FLAT_READY"
+                    cand_gp = compile_flat_gp_from_discovery(
+                        disc,
+                        base_gp=gp,
+                        capacity_limit=max_buckets,
+                        out_min=0,
+                        out_max=4,
+                        include_read_action=("READ" in prog0.actions),
+                        graph_version=gp.graph_version + 1,
+                    )
+                    cand_focus = {"N0": None}
+                    last_reason = "CANDIDATE_READY"
+
+        if (not committed) and cand_gp is not None:
+            compat_states, unique_moore = recover_compatible_live_states(cand_gp, cand_focus, live_history)
+            if (not compat_states) or (not unique_moore):
+                handoff_wait_unknown += 1
+                unknown_count += 1
+                last_reason = "UNKNOWN_AMBIGUOUS_HANDOFF"
+            else:
+                s_cur = compat_states[0]
+                nids = sorted(cand_gp.node_ids())
+                proposed_buckets = {nid: int(s_cur[i]) for i, nid in enumerate(nids)}
+                cmsg = {
+                    "candidate_program_json": cand_gp.to_json(),
+                    "capacity_wall_witness": capacity_wall_witness,
+                    "cmd": "propose_commit",
+                    "evidence_receipt_uids": probe_receipt_uids + live_receipt_uids,
+                    "factor_cert_meta": factor_cert_meta,
+                    "proposed_live_buckets": proposed_buckets,
+                    "proposed_principal_focus": cand_focus,
+                }
+                sys.stdout.write(json.dumps(cmsg, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                cresp = json.loads(sys.stdin.readline())
+                if cresp.get("ok"):
+                    committed = True
+                    gp = cand_gp
+                    mitosis_triggered = 1 if len(cand_gp.node_ids()) > 1 else 0
+                    last_reason = "COMMITTED"
+                else:
+                    last_reason = str(cresp.get("reason", "REJECTED"))
+                    unknown_count += 1
+
+        sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+        sys.stdout.flush()
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "cmd": "submit_phase2",
+                "status": outcome_status,
+                "telemetry": {
+                    "capacity_wall_witness_present": 1 if capacity_wall_witness else 0,
+                    "committed": 1 if committed else 0,
+                    "coupling_detected": coupling_detected,
+                    "coupling_witness": coupling_witness,
+                    "cross_intervention_checks_passed": ci_passed,
+                    "cross_intervention_checks_total": ci_total,
+                    "handoff_wait_unknown_count": handoff_wait_unknown,
+                    "joint_states_explored_at_factor_discovery": joint_states_at_disc,
+                    "last_reason": last_reason,
+                    "max_witness_suffix_depth": max_witness_depth,
+                    "mitosis_triggered": mitosis_triggered,
+                    "outcome_status": outcome_status,
+                    "queries_at_factor_discovery": queries_at_disc,
+                    "reported_search_ops": search_ops,
+                    "symbols_at_factor_discovery": symbols_at_disc,
+                    "unknown_count": unknown_count,
+                    "uses_factored_transition": uses_factored,
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
 def main() -> int:
     _assert_zero_leak_imports()
     init_line = sys.stdin.readline()
@@ -1018,6 +1337,10 @@ def main() -> int:
         return _run_online_drift_worker(init)
     if init.get("mode") == "stress_capability":
         return _run_stress_capability_worker(init)
+    if init.get("mode") == "deep_suffix_seq":
+        return _run_deep_suffix_seq_worker(init)
+    if init.get("mode") == "online_product_mitosis":
+        return _run_online_product_mitosis_worker(init)
 
     pub = init["public_spec"]
     scheduler = str(init["scheduler"])

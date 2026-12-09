@@ -22,6 +22,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `run_native_phase1_1.py`
   - `run_native_phase1_2.py`
   - `run_native_phase1_3.py`
+  - `run_native_phase2.py`
 - `tests/`
   - `test_clunity_ref_v1_acceptance.py` (23 tests)
   - `test_clunity_ref_v2_acceptance.py` (8 tests: Appendix fixture, shared principal, SwitchPrincipal vs RebindDelivery, channel-id drain, mutual cycles, 3-part resume, v1->v2 migration, v2 red-team)
@@ -30,6 +31,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_native_phase1_1.py` (4 tests: AST zero-leak & minimal sandbox isolation, 8-stage mechanism invariants, `τ_fwd > 0` & scheduler divergence, `GrowthOnly` vs `Quotient` telemetry contract)
   - `test_native_phase1_2.py` (5 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap, insufficient-evidence `Unknown` + host causal-witness rejection red-team)
   - `test_native_phase1_3.py` (4 tests: AST zero-leak, Stage 6 omitted-receipt & same-principal-patch Gate 2 red-team, Stage 7 equal-net/varying-stress impossibility vs capability, Stage 7 `Unknown` & omitted-receipt red-team)
+  - `test_native_phase2.py` (5 tests: AST zero-leak / zero-L*-RPNI / stage-name absence, deep hidden states `m ∈ {4, 5, 8}` + `Cap4` depth-4 ablation, `4×5` mixed-receipt in-node `K=24` vs capacity-triggered physical mitosis `K=8` + in-flight `OUT_PIPE` continuity, hidden-coupling negative control under full & tight budgets, 6-vector Phase 2 commit-gate red-team)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -45,6 +47,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase1_3_deterministic_metrics.json` (`SHA256=17D13B37EA1D...`, 20 unseen seeds `2000..2019` hardened Stage 6 + 20 unseen seeds `3000..3019` Stage 7 equal-net/varying-stress = 220 runs, `FLOATS=0`)
   - `native_phase1_3_runtime_profile.json` (`SHA256=B16C08F75653...`)
   - `native_phase1_3_replay_sample.json` (`SHA256=34FE4068839C...`, Stage 6 `2000..2001` & Stage 7 `3000..3001` replay bundles)
+  - `native_phase2_deterministic_metrics.json` (`SHA256=A81B544CF987...`, 272 isolated runs across `m ∈ {4, 5, 8}` deep states, `4×5` mixed-receipt product & mitosis, and `4×5` hidden-coupling control, `FLOATS=0`)
+  - `native_phase2_runtime_profile.json` (`SHA256=7C8E29B77255...`)
+  - `native_phase2_replay_sample.json` (`SHA256=44BD678C2FA7...`, Module A `m=8` `4002`, Module B `K=24` & `K=8` `5000`, Module C coupled `6000` replay bundles)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
 - `native_clunity/`
@@ -52,7 +57,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `envs/` — Process-isolated JSON-Lines host (`isolated_host.py`) & randomized generators (`stage_generators.py`) for Stages 1–5 (`stage1_logic_basic`, `stage2a_xor2`, `stage2b_xor3`, `stage3_int_func`, `stage4_history_parity`, `stage5_hidden_mod`), parent-enforced bounds/quotas, zero provenance, and DP-balanced full-prefix post-freeze evaluation.
   - `learner/` — Native Phase 1 learner (`frozen_spec.py`, version-bound `evidence_ledger.py`, pure-integer R1 `r1_local_fit.py`, input-split + causal back-prop chain split + 3-valued tentative `/~` `r2_causal_revision.py`, namespace-stubbed subprocess `worker.py` with 5 schedulers: `Uniform`, `Residual`, `Uncertainty`, `Conflict`, `Stress`) with zero `L*`, `RPNI`, gradient descent, or task-name branching.
 - `native_clunity_v2/`
-  - Phase 1.1–1.3 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/isolated_host.py`, `envs/online_drift_stage6.py`, and `envs/stress_capability_stage7.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), online causal drift with authoritative full-boundary Gate 2 closure (`envs/online_drift_stage6.py`), equal-net/varying-stress capability benchmark (`envs/stress_capability_stage7.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,worker}.py`).
+  - Phase 1.1–2 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/{isolated_host,online_drift_stage6,stress_capability_stage7,phase2_deep_states,phase2_product_mitosis}.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), deep hidden-state suite `m ∈ {4, 5, 8}` (`envs/phase2_deep_states.py`), online `4×5` mixed-receipt product factorization / capacity mitosis / hidden-coupling control (`envs/phase2_product_mitosis.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,r2_deep_suffix,r3_online_factor,worker}.py`).
 
 ## Reproduce
 
@@ -68,11 +73,12 @@ python -B experiments/run_native_phase1.py --seeds 20 --workers 16
 python -B experiments/run_native_phase1_1.py --seed-offset 1000 --seeds 20 --workers 16
 python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --workers 16
 python -B experiments/run_native_phase1_3.py --seed-offset-s6 2000 --seed-offset-s7 3000 --seeds 20 --workers 16
+python -B experiments/run_native_phase2.py --workers 16
 ```
 
 ### Verified Artifacts
 
-- `tests`: `54 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 tests)
+- `tests`: `59 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `5` Native Phase 2 tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -85,8 +91,27 @@ python -B experiments/run_native_phase1_3.py --seed-offset-s6 2000 --seed-offset
 - `results/native_phase1_2_runtime_profile.json` SHA-256: `92371699707455E21A5448E8155AA6C9DC17D25BEFC6B87125415048BE847155` (`FLOATS=0`)
 - `results/native_phase1_2_replay_sample.json` SHA-256: `AFDAEE0C4BD9757236641ABE339E0D7F76C3CBC394BF40A93458B0C2B0E76BF2` (`FLOATS=0`)
 - `results/native_phase1_3_deterministic_metrics.json` SHA-256 (unseen Stage 6 `2000..2019` + Stage 7 `3000..3019`, 220 runs): `17D13B37EA1D9C10F7A3AAAEC379711A4AA159892B7A0A00A72BA02A30373DB3` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `A3E26E81853E12BEEA6D5A2B5B80295789AF2D39A3739023BE51E11D24528B00`)
-- `results/native_phase1_3_runtime_profile.json` SHA-256: `B16C08F7565370586BA647A8DB2A35E524A7F15910F6B48CBDC02C726E6833D0` (`FLOATS=0`)
+- `results/native_phase1_3_runtime_profile.json` SHA-256: `B16C08F7565370586BA647A8DB2A35E5224A7F15910F6B48CBDC02C726E6833D0`
 - `results/native_phase1_3_replay_sample.json` SHA-256: `34FE4068839C00FBBDD965767D11476B1014955F6C057FDA8B2EAA846945F3C6` (`FLOATS=0`)
+- `results/native_phase2_deterministic_metrics.json` SHA-256 (unseen `4000..4023` deep states, `5000..5019` `4×5` product/mitosis, `6000..6019` hidden coupling = 272 runs): `A81B544CF987C6A88CD33244A4D91F57446C9D0860CA79FD20941BDF694F09BC` (`FLOATS=0`; subset `PYTHONHASHSEED=0` == `42` verified `C80DD6DEE19409365299CB5BCB21F8655E9604019C0A71CDBBA49133B2A8D8B5`)
+- `results/native_phase2_runtime_profile.json` SHA-256: `7C8E29B77255577C112B715F3CCAC9E0EC2F53FB9829E509F01A2FD8C9C1E1B6` (`FLOATS=0`)
+- `results/native_phase2_replay_sample.json` SHA-256: `44BD678C2FA7654000B6314133D4A2385BA965D2839EE64A1490616B585BF6F8` (`FLOATS=0`)
+
+### Native Phase 2 Honest Unseen-Seed Summary (272 runs, `ABNORMAL_FAILURES=0`)
+
+- **Module A — Deep Hidden States (`m ∈ {4, 5, 8}`, seeds `4000..4023`, 72 runs)**:
+  - Exact shortest distinguishing depths are `2` (`m=4`), `3` (`m=5`), and `6` (`m=8`).
+  - `Legacy_Phase1_K16`: `3/24` (`m4=2/8`, `m5=1/8`, `m8=0/8`, `q_med=180`).
+  - `ActiveSuffix_Cap4_K16` (depth capped at 4): `16/24` (`m4=8/8`, `m5=8/8`, **`m8=0/8`**, `d_med(m8)=3`, `q_med=49`).
+  - `ActiveSuffix_Adaptive_K16`: **`24/24`** (**`m4=8/8` (`q_med=40`, `d=2`), `m5=8/8` (`q_med=60`, `d=3`), `m8=8/8` (`q_med=127`, `d=6`)**, `2,307 B`, `1000‰` prefix accuracy).
+- **Module B — Online `4×5` Mixed-Receipt Product Factorization & Capacity Mitosis (`5000..5019`, 120 runs, `20` reachable states, `190` distinguishable pairs)**:
+  - `Flat_K24` (`0/20`, `q_tot=220`, budget exhausted learning 20 states without `×`) & `Flat_K8` (`0/20`, hits capacity wall at `8` states, `q_tot=85`) & `Factored_InNode_K8` (`0/20`, certifies factors & hits capacity wall `20 > 8` with mitosis disabled).
+  - `Factored_InNode_K24` & `Factored_Mitosis_K24`: **`20/20`** (`nodes=1`, **`uses_factored_transition=20`**, **`mitosis_triggered=0`** — no unnecessary split at `K=24`), discovering both factors in `q_disc=90` queries (`js_disc=16 < 20`), waiting cleanly through ambiguous early live ticks (`handoff_wait_unknown=60` across 20 runs), and achieving `first_post_commit_mix_ok=20/20`, `in_flight_old_pkt_delivered=20/20`, `post_commit_steady_loss=0`, `12,000` eval ops / `19,200` cross bits / `6,044 B`.
+  - `Factored_Mitosis_K8`: **`20/20`** (`nodes=2`, **`mitosis_triggered=20`**, `uses_factored_transition=0`), proving the `20 > 8` capacity wall with pairwise receipt witnesses, splitting physically into `N0_L` (`4` states) `~> N0` (`5` states), and passing `check_and_commit` hot handoff with **`first_post_commit_mix_ok=20/20`**, **`in_flight_old_pkt_delivered=20/20`**, **`post_commit_steady_loss=0`**, `24,000` eval ops / `24,000` cross bits / **`5,397 B`**.
+- **Module C — Hidden-Coupling Negative Control (`stage9b_hidden_coupling_4x5`, `6000..6019`, 80 runs)**:
+  - Under full budget (`max_queries=220`), both `Factored_InNode_K24_Coupled` and `Factored_Mitosis_K8_Coupled` reject premature independence at cross-intervention with **`20/20` `coupling_detected`**, **`0` `false_independence_commit`**, and **`20/20` safe** (`q_med=136`).
+  - Under tight budget (`max_queries=75`), both `TightBudget_InNode_K24_Coupled` and `TightBudget_Mitosis_K8_Coupled` abstain with **`0` `false_independence_commit`**, `20` `Unknown` abstentions, and **`20/20` safe**.
+
 
 ### Native Phase 1.3 Honest 20-Unseen-Seed Summary (220 runs, `ABNORMAL_FAILURES=0`)
 

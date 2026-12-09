@@ -47,6 +47,7 @@ class VersionedEvidenceSnapshotV2:
     traces_by_ep: List[List[StepTraceRecV2]] = field(default_factory=list)
     total_residuals: int = 0
     total_conflicts: int = 0
+    max_witness_suffix_depth: int = 0
 
 
 def recompute_versioned_evidence_v2(
@@ -56,6 +57,7 @@ def recompute_versioned_evidence_v2(
     is_stateless: bool,
     principal_focus: Optional[Mapping[str, Optional[str]]] = None,
     nid: str = "N0",
+    max_suffix_len: int = 4,
 ) -> VersionedEvidenceSnapshotV2:
     """Re-evaluates ALL raw episodes from scratch through `gp` via CLUnity v2 `step_graph`."""
     prog = gp.node_program(nid)
@@ -209,9 +211,10 @@ def recompute_versioned_evidence_v2(
                             break
                 else:
                     by_in_y[in_k] = (ep_i, t_i, out0)
-            # If 0-step input->output agrees (or residual remains after R1 fit with multi-law input!), check 1..4-step suffixes
+            # If 0-step input->output agrees, check 1..eff_max suffixes
             if not found_for_q:
-                for slen in (1, 2, 3, 4):
+                eff_max = (max((len(ep.steps) for ep in episodes), default=1) - 1) if max_suffix_len <= 0 else max_suffix_len
+                for slen in range(1, max(1, eff_max) + 1):
                     groups: Dict[Any, Tuple[int, int, int]] = {}
                     for ep_i, t_i in visits:
                         ep_obj = episodes[ep_i]
@@ -226,6 +229,8 @@ def recompute_versioned_evidence_v2(
                             g_ep, g_t, g_y = groups[end_key]
                             if g_y != end_y:
                                 found_for_q.append((g_ep, g_t, ep_i, t_i, slen))
+                                if slen > ev.max_witness_suffix_depth:
+                                    ev.max_witness_suffix_depth = slen
                                 if len(found_for_q) >= 16:
                                     break
                         else:
