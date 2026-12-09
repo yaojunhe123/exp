@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import re
@@ -71,6 +72,52 @@ def _signed_bipolar(val: int) -> Bipolar:
     return Bipolar(val, 0) if val >= 0 else Bipolar(0, -val)
 
 
+def _replay_contract_case_delivery(
+    gp: GraphProgramV2,
+    case: ContractCaseV2,
+    default_focus: Mapping[str, Optional[str]],
+    *,
+    ledger: Optional[MutableResourceLedgerV2] = None,
+) -> Any:
+    focus = dict(default_focus) if case.principal_focus is None else dict(case.principal_focus)
+    node_set = set(gp.node_ids())
+    bmap = dict(case.init_buckets)
+    for nid in node_set:
+        if nid not in bmap:
+            bmap[nid] = gp.node_program(nid).init_bucket
+        focus.setdefault(nid, None)
+
+    snap = LiveSnapshotV2(
+        graph_version=gp.graph_version,
+        tick_idx=0,
+        live_step_seq=0,
+        node_buckets=tuple((nid, bmap[nid]) for nid in sorted(node_set)),
+        principal_focus=tuple((nid, focus[nid]) for nid in sorted(node_set)),
+        channel_buffers=case.channel_init,
+    )
+    delivered = None
+    for t_idx, raw_act in enumerate(case.action_sequence):
+        acts = {nid: raw_act for nid in node_set} if isinstance(raw_act, str) else dict(raw_act)
+        ext_in = dict(case.external_inputs_seq[t_idx]) if t_idx < len(case.external_inputs_seq) else {}
+        ext_in_dict = {nid: dict(slots) for nid, slots in ext_in.items()}
+        env_r = dict(case.env_readings_seq[t_idx]) if t_idx < len(case.env_readings_seq) else {}
+        env_r_dict = {eid: dict(slots) for eid, slots in env_r.items()}
+        res = step_graph(gp, snap, ExternalFrameV2(actions=acts, external_inputs=ext_in_dict, env_object_readings=env_r_dict))
+        if ledger is not None:
+            ledger.verification_ops += 1
+        for robs in res.receiver_observations:
+            if robs.receiver_id == case.receiver_id and robs.overload_slots:
+                raise ValueError(f"CASE_OVERLOAD:{case.case_id}:{robs.overload_slots}")
+        delivered = None
+        for dm in res.deliveries:
+            if dm.receiver_id == case.receiver_id:
+                fdict = dm.field_dict()
+                if case.field_name in fdict:
+                    delivered = fdict[case.field_name]
+        snap = res.snapshot_next
+    return delivered
+
+
 def validate_and_commit_phase3_param_patch(
     *,
     live_graph: LiveGraphV2,
@@ -83,6 +130,8 @@ def validate_and_commit_phase3_param_patch(
     proposal_id: str,
     allow_readout_op_fit: bool = False,
     require_exact_new_train: bool = True,
+    new_train_rmse_cap: Optional[int] = None,
+    new_train_max_err_cap: Optional[int] = None,
     commit_ledger: Optional[MutableResourceLedgerV2] = None,
 ) -> CommitOutcomeV2:
     """Validates strict parameter-only patch scope (fixed topology/buckets/focus) and runs real `check_and_commit`."""
@@ -130,7 +179,43 @@ def validate_and_commit_phase3_param_patch(
     if require_exact_new_train:
         new_ct = (TaskContractV2("phase3_new_train_receipts", new_train_cases[0].receiver_id, new_train_cases[0].field_name, tuple(new_train_cases)),) if new_train_cases else ()
     else:
-        # Check exact replay on cases that pass while requiring strict L1 improvement over gp0 (checked below)
+        if new_train_cases and (new_train_rmse_cap is not None or new_train_max_err_cap is not None):
+            default_focus = live_graph.snapshot.focus_map()
+            base_sq = 0
+            cand_sq = 0
+            cand_max_err = 0
+            for case in new_train_cases:
+                yt = int(case.expected_sequence[-1])
+                try:
+                    yb = int(_replay_contract_case_delivery(gp0, case, default_focus, ledger=commit_ledger))
+                    yc = int(_replay_contract_case_delivery(cand_gp, case, default_focus, ledger=commit_ledger))
+                except Exception as exc:
+                    return CommitOutcomeV2("Rejected", f"GATE2_PRECISION_CONTRACT_ERROR:{exc}", gp0.graph_version)
+                eb = yb - yt
+                ec = abs(yc - yt)
+                base_sq += eb * eb
+                cand_sq += ec * ec
+                if ec > cand_max_err:
+                    cand_max_err = ec
+            cand_rmse = math.isqrt(cand_sq // max(1, len(new_train_cases)))
+            if cand_sq >= base_sq:
+                return CommitOutcomeV2(
+                    "Rejected",
+                    f"GATE2_PRECISION_CONTRACT_NO_IMPROVEMENT:cand_sq={cand_sq}:base_sq={base_sq}",
+                    gp0.graph_version,
+                )
+            if new_train_rmse_cap is not None and cand_rmse > new_train_rmse_cap:
+                return CommitOutcomeV2(
+                    "Rejected",
+                    f"GATE2_PRECISION_CONTRACT_RMSE_EXCEEDED:rmse={cand_rmse}:cap={new_train_rmse_cap}",
+                    gp0.graph_version,
+                )
+            if new_train_max_err_cap is not None and cand_max_err > new_train_max_err_cap:
+                return CommitOutcomeV2(
+                    "Rejected",
+                    f"GATE2_PRECISION_CONTRACT_MAXERR_EXCEEDED:max_err={cand_max_err}:cap={new_train_max_err_cap}",
+                    gp0.graph_version,
+                )
         new_ct = ()
 
     batch = ProposalBatchV2(
@@ -165,11 +250,21 @@ def _run_isolated_param_worker(
     n_restarts: int,
     learner_seed: int,
     allow_readout_op_fit: bool = False,
-    timeout_sec: int = 60,
+    weight_caps: Optional[Mapping[str, int]] = None,
+    bias_caps: Optional[Mapping[str, int]] = None,
+    enable_gauge_align: bool = True,
+    enable_dead_prune: bool = True,
+    enable_ste_qat: bool = True,
+    use_anchor_init: bool = False,
+    lr_permille: Optional[int] = None,
+    timeout_sec: int = 120,
 ) -> Tuple[Optional[GraphProgramV2], Dict[str, Any], str]:
-    init_msg = {
+    init_msg: Dict[str, Any] = {
         "allow_readout_op_fit": 1 if allow_readout_op_fit else 0,
         "cmd": "init",
+        "enable_dead_prune": 1 if enable_dead_prune else 0,
+        "enable_gauge_align": 1 if enable_gauge_align else 0,
+        "enable_ste_qat": 1 if enable_ste_qat else 0,
         "episodes": list(episodes_payload),
         "learner_seed": int(learner_seed),
         "max_param": int(max_param),
@@ -179,8 +274,15 @@ def _run_isolated_param_worker(
         "program_json": gp0.to_json(),
         "strategy": strategy,
         "trainable_nodes": list(trainable_nodes),
+        "use_anchor_init": 1 if use_anchor_init else 0,
         "use_old_supervision": 1 if use_old_supervision else 0,
     }
+    if weight_caps is not None:
+        init_msg["weight_caps"] = {str(k): int(v) for k, v in weight_caps.items()}
+    if bias_caps is not None:
+        init_msg["bias_caps"] = {str(k): int(v) for k, v in bias_caps.items()}
+    if lr_permille is not None:
+        init_msg["lr_permille"] = int(lr_permille)
     minimal_env: Dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
     for key in ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP"):
         if key in os.environ:
@@ -812,16 +914,25 @@ def run_isolated_phase3_2layer_episode(
         strat = "r1_coord_frozen"
         allow_op = True
         ne, nr = 1, 1
+        en_ga, en_dp = False, False
     elif arm_kind == "frozen_hidden_r1":
         t_nodes = ("OUT_NODE",)
         strat = "r1_coord_expanded"
         allow_op = False
         ne, nr = 1, 1
+        en_ga, en_dp = False, False
     elif arm_kind == "backprop_2layer":
         t_nodes = ("H1", "H2", "H3", "OUT_NODE")
         strat = "bipolar_backprop"
         allow_op = False
-        ne, nr = 180, 8
+        ne, nr = 200, 8
+        en_ga, en_dp = True, True
+    elif arm_kind == "backprop_2layer_no_gauge_prune":
+        t_nodes = ("H1", "H2", "H3", "OUT_NODE")
+        strat = "bipolar_backprop"
+        allow_op = False
+        ne, nr = 200, 8
+        en_ga, en_dp = False, False
     else:
         raise ValueError(f"Unknown arm_kind {arm_kind!r}")
 
@@ -836,6 +947,8 @@ def run_isolated_phase3_2layer_episode(
         n_restarts=nr,
         learner_seed=learner_seed,
         allow_readout_op_fit=allow_op,
+        enable_gauge_align=en_ga,
+        enable_dead_prune=en_dp,
     )
 
     # Add delayed pipe drain check on live snapshot
@@ -1264,6 +1377,774 @@ def run_isolated_phase3_shared_stress_episode(
     }
     assert_no_floats(det_rec)
     replay = {"group_name": group_name, "program_json": (cand_gp if cand_gp is not None else lg.gp).to_json(), "seed": int(task.seed), "stage_id": task.stage_id} if include_replay_bundle else None
+    if replay is not None:
+        assert_no_floats(replay)
+    return IsolationRunResultV2(det_rec, (t1 - t0) // 1000, replay)
+
+
+# ===========================================================================
+# Module 3.4: Smooth 1D & 2D Continuous Nonlinear Function Fitting vs Float64 MLP
+# ===========================================================================
+
+SMOOTH_SX: int = 64
+SMOOTH_SY: int = 1000
+SMOOTH_DIV: int = 64
+
+
+@dataclass(frozen=True)
+class Phase3SmoothContinuousTask:
+    stage_id: str
+    seed: int
+    family_name: str
+    dim: int
+    true_old_w1: int
+    true_old_w2: int
+    train_pts: Tuple[Tuple[int, ...], ...]
+    train_ys: Tuple[int, ...]
+    eval_pts: Tuple[Tuple[int, ...], ...]
+    eval_ys: Tuple[int, ...]
+    task_summary: Mapping[str, Any] = field(default_factory=dict)
+
+    def eval_old(self, pt: Sequence[int]) -> int:
+        x1 = int(pt[0])
+        x2 = int(pt[1]) if self.dim > 1 else 0
+        return self.true_old_w1 * x1 + self.true_old_w2 * x2
+
+
+def generate_phase3_smooth_continuous_task(seed: int) -> Phase3SmoothContinuousTask:
+    rng = ((seed + 1) * 1700201 + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+
+    def rand_int(bound: int) -> int:
+        nonlocal rng
+        rng = _lcg_next(rng)
+        return (rng >> 16) % bound
+
+    def rand_unit() -> float:
+        return rand_int(10000) / 10000.0
+
+    def rand_range(lo: float, hi: float) -> float:
+        return lo + (hi - lo) * rand_unit()
+
+    fam_idx = seed % 5
+    fam_names = (
+        "1D_trig_mix",
+        "1D_runge_bump",
+        "1D_osc_envelope",
+        "2D_wave_surface",
+        "2D_nonsep_poly_bump",
+    )
+    family_name = fam_names[fam_idx]
+
+    if fam_idx < 3:
+        dim = 1
+        train_pts: Tuple[Tuple[int, ...], ...] = tuple((-64 + 4 * i,) for i in range(33))
+        eval_pts: Tuple[Tuple[int, ...], ...] = tuple((-62 + 4 * i,) for i in range(32))
+    else:
+        dim = 2
+        train_pts = tuple((-60 + 20 * i, -60 + 20 * j) for i in range(7) for j in range(7))
+        eval_pts = tuple((-50 + 20 * i, -50 + 20 * j) for i in range(6) for j in range(6))
+
+    if fam_idx == 0:
+        a1 = rand_range(0.65, 1.2)
+        w1 = rand_range(2.5, 4.0)
+        p1 = rand_range(0.0, 3.0)
+        s2 = 1.0 if rand_int(2) == 0 else -1.0
+        a2 = s2 * rand_range(0.25, 0.7)
+        w2 = rand_range(1.5, 3.0)
+        p2 = rand_range(0.0, 3.0)
+
+        def raw_fn(pt: Tuple[int, ...]) -> float:
+            u = pt[0] / float(SMOOTH_SX)
+            return a1 * math.sin(w1 * u + p1) + a2 * math.cos(w2 * u + p2)
+
+    elif fam_idx == 1:
+        a1 = rand_range(0.8, 1.3)
+        k1 = rand_range(5.0, 11.0)
+        c1 = rand_range(-0.35, 0.35)
+        s2 = 1.0 if rand_int(2) == 0 else -1.0
+        a2 = s2 * rand_range(0.25, 0.8)
+        k2 = rand_range(4.0, 9.0)
+        c2 = rand_range(-0.6, 0.6)
+
+        def raw_fn(pt: Tuple[int, ...]) -> float:
+            u = pt[0] / float(SMOOTH_SX)
+            return a1 / (1.0 + k1 * (u - c1) ** 2) + a2 * math.exp(-k2 * (u - c2) ** 2)
+
+    elif fam_idx == 2:
+        a1 = rand_range(0.8, 1.2)
+        k = rand_range(1.5, 4.0)
+        w = rand_range(2.2, 3.8)
+        p = rand_range(-0.8, 0.8)
+        a2 = rand_range(-0.45, 0.45)
+
+        def raw_fn(pt: Tuple[int, ...]) -> float:
+            u = pt[0] / float(SMOOTH_SX)
+            return a1 * math.exp(-k * u * u) * math.cos(w * u + p) + a2 * u
+
+    elif fam_idx == 3:
+        a1 = rand_range(0.7, 1.2)
+        w1 = rand_range(1.6, 2.6)
+        p1 = rand_range(-0.6, 0.6)
+        w2 = rand_range(1.6, 2.6)
+        p2 = rand_range(-0.6, 0.6)
+        a2 = rand_range(-0.35, 0.35)
+
+        def raw_fn(pt: Tuple[int, ...]) -> float:
+            u1 = pt[0] / float(SMOOTH_SX)
+            u2 = pt[1] / float(SMOOTH_SX)
+            return a1 * math.sin(w1 * u1 + p1) * math.cos(w2 * u2 + p2) + a2 * (u1 - u2)
+
+    else:
+        a1 = rand_range(0.4, 1.0)
+        s2 = 1.0 if rand_int(2) == 0 else -1.0
+        a2 = s2 * rand_range(0.3, 0.9)
+        a3 = rand_range(-0.8, 0.8)
+        s4 = 1.0 if rand_int(2) == 0 else -1.0
+        a4 = s4 * rand_range(0.4, 0.9)
+        k = rand_range(2.0, 4.5)
+        c1 = rand_range(-0.35, 0.35)
+        c2 = rand_range(-0.35, 0.35)
+
+        def raw_fn(pt: Tuple[int, ...]) -> float:
+            u1 = pt[0] / float(SMOOTH_SX)
+            u2 = pt[1] / float(SMOOTH_SX)
+            return a1 * u1 * u1 + a2 * u2 * u2 + a3 * u1 * u2 + a4 * math.exp(-k * ((u1 - c1) ** 2 + (u2 - c2) ** 2))
+
+    raw_all = [raw_fn(pt) for pt in train_pts + eval_pts]
+    max_abs = max(max(abs(v) for v in raw_all), 1e-6)
+    target_amp = float(720 + rand_int(201))  # [720, 920] milli-units
+    scale_y = target_amp / max_abs
+    train_ys = tuple(int(round(raw_fn(pt) * scale_y)) for pt in train_pts)
+    eval_ys = tuple(int(round(raw_fn(pt) * scale_y)) for pt in eval_pts)
+
+    ow1 = (-2, -1, 1, 2)[rand_int(4)]
+    ow2 = (-2, -1, 1, 2)[rand_int(4)] if dim == 2 else 0
+
+    return Phase3SmoothContinuousTask(
+        stage_id="phase3_4_smooth_continuous_fitting",
+        seed=seed,
+        family_name=family_name,
+        dim=dim,
+        true_old_w1=ow1,
+        true_old_w2=ow2,
+        train_pts=train_pts,
+        train_ys=train_ys,
+        eval_pts=eval_pts,
+        eval_ys=eval_ys,
+        task_summary={
+            "dim": dim,
+            "family": family_name,
+            "num_eval": len(eval_pts),
+            "num_train": len(train_pts),
+            "seed": seed,
+        },
+    )
+
+
+def _build_smooth_continuous_live_graph(
+    task: Phase3SmoothContinuousTask,
+    *,
+    single_node: bool,
+    hidden_width: int = 16,
+) -> Tuple[GraphProgramV2, LiveGraphV2, Tuple[TaskContractV2, ...]]:
+    dim = task.dim
+    in_hub_ports_x1 = (PortSpec("x1", "bipolar", min_val=0, max_val=64, bit_width=8, optional=False, absent_behavior="zero", accepts_external=True),)
+    prog_inx1 = NodeProgram(
+        program_id="prog_IN_X1",
+        version=1,
+        num_buckets=1,
+        capacity_limit=2,
+        init_bucket=0,
+        actions=("STEP",),
+        input_ports=in_hub_ports_x1,
+        bias=(BIPOLAR_ZERO,),
+        weights=((Bipolar(1, 0),),),
+        input_conds=(),
+        transitions=(TransitionEntry(0, "STEP", (), 0),),
+        output_fields=(ProjectionRule("val", "bipolar", param_a=0, result_kind="bipolar", bit_width=16),),
+    )
+    progs: List[NodeProgram] = [prog_inx1]
+    ntp: List[Tuple[str, str]] = [("IN_X1", "prog_IN_X1")]
+    contracts: List[DeliveryContract] = []
+    focus: Dict[str, Optional[str]] = {"IN_X1": None}
+
+    if dim == 2:
+        in_hub_ports_x2 = (PortSpec("x2", "bipolar", min_val=0, max_val=64, bit_width=8, optional=False, absent_behavior="zero", accepts_external=True),)
+        prog_inx2 = NodeProgram(
+            program_id="prog_IN_X2",
+            version=1,
+            num_buckets=1,
+            capacity_limit=2,
+            init_bucket=0,
+            actions=("STEP",),
+            input_ports=in_hub_ports_x2,
+            bias=(BIPOLAR_ZERO,),
+            weights=((Bipolar(1, 0),),),
+            input_conds=(),
+            transitions=(TransitionEntry(0, "STEP", (), 0),),
+            output_fields=(ProjectionRule("val", "bipolar", param_a=0, result_kind="bipolar", bit_width=16),),
+        )
+        progs.append(prog_inx2)
+        ntp.append(("IN_X2", "prog_IN_X2"))
+        focus["IN_X2"] = None
+
+    internal_x_ports = tuple(
+        PortSpec(f"in_x{d + 1}", "bipolar", min_val=0, max_val=64, bit_width=8, optional=False, absent_behavior="zero", accepts_external=False)
+        for d in range(dim)
+    )
+
+    # Immutable old linear branch driven by IN_X1 (/ IN_X2)
+    old_w = (_signed_bipolar(task.true_old_w1),) + ((_signed_bipolar(task.true_old_w2),) if dim == 2 else ())
+    prog_old = NodeProgram(
+        program_id="prog_H_OLD",
+        version=1,
+        num_buckets=1,
+        capacity_limit=2,
+        init_bucket=0,
+        actions=("STEP",),
+        input_ports=internal_x_ports,
+        bias=(BIPOLAR_ZERO,),
+        weights=(old_w,),
+        input_conds=(),
+        transitions=(TransitionEntry(0, "STEP", (), 0),),
+        output_fields=(ProjectionRule("old_out", "net", param_a=0, result_kind="scalar", bit_width=12),),
+    )
+    progs.append(prog_old)
+    ntp.append(("H_OLD", "prog_H_OLD"))
+    focus["H_OLD"] = None
+    contracts.append(DeliveryContract("ch_x1_old", "IN_X1", "H_OLD", (FieldRoute("val", "in_x1"),), delay=0, contract_kind="ordinary_input"))
+    if dim == 2:
+        contracts.append(DeliveryContract("ch_x2_old", "IN_X2", "H_OLD", (FieldRoute("val", "in_x2"),), delay=0, contract_kind="ordinary_input"))
+
+    if single_node:
+        prog_n0 = NodeProgram(
+            program_id="prog_N0",
+            version=1,
+            num_buckets=1,
+            capacity_limit=4,
+            init_bucket=0,
+            actions=("STEP",),
+            input_ports=internal_x_ports,
+            bias=(BIPOLAR_ZERO,),
+            weights=(tuple(BIPOLAR_ZERO for _ in range(dim)),),
+            input_conds=(),
+            transitions=(TransitionEntry(0, "STEP", (), 0),),
+            output_fields=(ProjectionRule("out", "net", param_a=0, result_kind="scalar", bit_width=24),),
+        )
+        progs.append(prog_n0)
+        ntp.append(("N0", "prog_N0"))
+        focus["N0"] = None
+        contracts.append(DeliveryContract("ch_x1_n0", "IN_X1", "N0", (FieldRoute("val", "in_x1"),), delay=0, contract_kind="ordinary_input"))
+        if dim == 2:
+            contracts.append(DeliveryContract("ch_x2_n0", "IN_X2", "N0", (FieldRoute("val", "in_x2"),), delay=0, contract_kind="ordinary_input"))
+        contracts.append(DeliveryContract("ch_new", "N0", "OUT_NEW", (FieldRoute("out", "out"),), delay=0, contract_kind="fixed_delivery"))
+    else:
+        for idx in range(hidden_width):
+            nid_h = f"H{idx + 1}"
+            prog_h = NodeProgram(
+                program_id=f"prog_{nid_h}",
+                version=1,
+                num_buckets=1,
+                capacity_limit=4,
+                init_bucket=0,
+                actions=("STEP",),
+                input_ports=internal_x_ports,
+                bias=(BIPOLAR_ZERO,),
+                weights=(tuple(Bipolar(1, 0) if d == 0 else BIPOLAR_ZERO for d in range(dim)),),
+                input_conds=(),
+                transitions=(TransitionEntry(0, "STEP", (), 0),),
+                output_fields=(ProjectionRule("h_val", "relu_pos", param_a=0, result_kind="scalar", bit_width=16),),
+            )
+            progs.append(prog_h)
+            ntp.append((nid_h, f"prog_{nid_h}"))
+            focus[nid_h] = None
+            contracts.append(DeliveryContract(f"ch_x1_{nid_h}", "IN_X1", nid_h, (FieldRoute("val", "in_x1"),), delay=0, contract_kind="ordinary_input"))
+            if dim == 2:
+                contracts.append(DeliveryContract(f"ch_x2_{nid_h}", "IN_X2", nid_h, (FieldRoute("val", "in_x2"),), delay=0, contract_kind="ordinary_input"))
+
+        out_ports = tuple(
+            PortSpec(f"in_h{idx + 1}", "bipolar", min_val=0, max_val=16384, bit_width=16, optional=False, absent_behavior="zero", accepts_external=False)
+            for idx in range(hidden_width)
+        )
+        prog_out = NodeProgram(
+            program_id="prog_OUT_NODE",
+            version=1,
+            num_buckets=1,
+            capacity_limit=4,
+            init_bucket=0,
+            actions=("STEP",),
+            input_ports=out_ports,
+            bias=(BIPOLAR_ZERO,),
+            weights=(tuple(BIPOLAR_ZERO for _ in range(hidden_width)),),
+            input_conds=(),
+            transitions=(TransitionEntry(0, "STEP", (), 0),),
+            output_fields=(ProjectionRule("out", "floordiv_net", param_a=SMOOTH_DIV, result_kind="scalar", bit_width=24),),
+        )
+        progs.append(prog_out)
+        ntp.append(("OUT_NODE", "prog_OUT_NODE"))
+        focus["OUT_NODE"] = None
+        for idx in range(hidden_width):
+            contracts.append(
+                DeliveryContract(f"ch_h{idx + 1}_out", f"H{idx + 1}", "OUT_NODE", (FieldRoute("h_val", f"in_h{idx + 1}"),), delay=0, contract_kind="ordinary_input")
+            )
+        contracts.append(DeliveryContract("ch_new", "OUT_NODE", "OUT_NEW", (FieldRoute("out", "out"),), delay=0, contract_kind="fixed_delivery"))
+
+    contracts.append(DeliveryContract("ch_old", "H_OLD", "OUT_OLD", (FieldRoute("old_out", "out"),), delay=0, contract_kind="fixed_delivery", immutable_old=True))
+    contracts.append(DeliveryContract("ch_old_pipe", "H_OLD", "OUT_OLD_PIPE", (FieldRoute("old_out", "out"),), delay=1, contract_kind="fixed_delivery", init_payload=(("old_out", 0),), immutable_old=True))
+
+    recs = (
+        ReceiverSpec("OUT_NEW", (PortSpec("out", "scalar", min_val=-4000000, max_val=4000000, bit_width=24),)),
+        ReceiverSpec("OUT_OLD", (PortSpec("out", "scalar", min_val=-1024, max_val=1024, bit_width=12),)),
+        ReceiverSpec("OUT_OLD_PIPE", (PortSpec("out", "scalar", min_val=-1024, max_val=1024, bit_width=12),)),
+    )
+    gp0 = GraphProgramV2(
+        format_version=2,
+        graph_version=1,
+        programs=tuple(progs),
+        node_to_program=tuple(sorted(ntp)),
+        candidate_relations=(),
+        delivery_contracts=tuple(contracts),
+        receivers=recs,
+    )
+    all_nids = tuple(sorted(gp0.node_ids()))
+    snap0 = make_initial_snapshot_v2(gp0, focus)
+
+    def ext_map_for_pt(pt: Sequence[int]) -> Tuple[Tuple[str, Tuple[Tuple[str, Any], ...]], ...]:
+        if dim == 1:
+            return (("IN_X1", (("x1", _signed_bipolar(int(pt[0]))),)),)
+        return (("IN_X1", (("x1", _signed_bipolar(int(pt[0]))),)), ("IN_X2", (("x2", _signed_bipolar(int(pt[1]))),)))
+
+    old_pts = ((-48,), (0,), (32,), (64,)) if dim == 1 else ((-40, 20), (0, 0), (40, -20), (60, 20))
+    old_cases = tuple(
+        ContractCaseV2(
+            case_id=f"m4_old_{idx}",
+            init_buckets=tuple((nid, 0) for nid in all_nids),
+            action_sequence=("STEP",),
+            receiver_id="OUT_OLD",
+            field_name="out",
+            expected_sequence=(task.eval_old(pt),),
+            principal_focus=tuple(sorted(focus.items())),
+            external_inputs_seq=(ext_map_for_pt(pt),),
+        )
+        for idx, pt in enumerate(old_pts)
+    )
+    old_ct = (TaskContractV2("m4_old_immutable", "OUT_OLD", "out", old_cases, immutable_old=True),)
+    prov = StructuralProvenanceV2(1, (), old_ct)
+    oracle = PracticeOracleAuthority(f"p3_m4_{task.seed}_{1 if single_node else 2}")
+    return gp0, LiveGraphV2(gp0, snap0, prov, oracle), old_ct
+
+
+def _run_float64_mlp_h16_reference(
+    task: Phase3SmoothContinuousTask,
+    *,
+    learner_seed: int,
+    hidden_width: int = 16,
+    n_epochs: int = 500,
+    n_restarts: int = 2,
+) -> Dict[str, int]:
+    """External host-only Float64 Adam MLP reference (never exposed to learner/; outputs exact ints only)."""
+    tx = [[float(v) / float(SMOOTH_SX) for v in pt] for pt in task.train_pts]
+    ty = [float(y) / float(SMOOTH_SY) for y in task.train_ys]
+    ex = [[float(v) / float(SMOOTH_SX) for v in pt] for pt in task.eval_pts]
+    d = task.dim
+    best_sq = 1e18
+    best_params: Any = None
+
+    rng = ((learner_seed + 1) * 6364136223846793005 + 17) & ((1 << 64) - 1)
+    for _r in range(max(1, n_restarts)):
+        W: List[List[float]] = []
+        B: List[float] = []
+        C: List[float] = []
+        for k in range(hidden_width):
+            row: List[float] = []
+            for j in range(d):
+                rng = _lcg_next(rng)
+                raw_v = (((rng >> 16) % 13) - 6)
+                if raw_v == 0:
+                    raw_v = 3 if ((k + j) % 2 == 0) else -3
+                row.append(float(raw_v) / 4.0)
+            W.append(row)
+            anc = tx[((k + _r * 3) * len(tx)) // max(1, hidden_width) % len(tx)]
+            B.append(-sum(row[j] * anc[j] for j in range(d)))
+            C.append(0.25 if k % 2 == 0 else -0.25)
+        Bo = sum(ty) / float(len(ty))
+
+        mW = [[0.0] * d for _ in range(hidden_width)]
+        vW = [[0.0] * d for _ in range(hidden_width)]
+        mB = [0.0] * hidden_width
+        vB = [0.0] * hidden_width
+        mC = [0.0] * hidden_width
+        vC = [0.0] * hidden_width
+        mBo = 0.0
+        vBo = 0.0
+
+        for ep in range(1, n_epochs + 1):
+            gW = [[0.0] * d for _ in range(hidden_width)]
+            gB = [0.0] * hidden_width
+            gC = [0.0] * hidden_width
+            gBo = 0.0
+            for x, yt in zip(tx, ty):
+                hs = [max(0.0, B[k] + sum(W[k][j] * x[j] for j in range(d))) for k in range(hidden_width)]
+                pred = Bo + sum(C[k] * hs[k] for k in range(hidden_width))
+                diff = pred - yt
+                gBo += diff
+                for k in range(hidden_width):
+                    if hs[k] > 0.0:
+                        gC[k] += diff * hs[k]
+                        gp = diff * C[k]
+                        gB[k] += gp
+                        for j in range(d):
+                            gW[k][j] += gp * x[j]
+
+            lr = 0.05 if ep <= (2 * n_epochs) // 5 else (0.02 if ep <= (3 * n_epochs) // 4 else 0.005)
+            b1t = 1.0 - (0.9 ** ep)
+            b2t = 1.0 - (0.999 ** ep)
+            for k in range(hidden_width):
+                for j in range(d):
+                    mW[k][j] = 0.9 * mW[k][j] + 0.1 * gW[k][j]
+                    vW[k][j] = 0.999 * vW[k][j] + 0.001 * (gW[k][j] ** 2)
+                    W[k][j] -= lr * (mW[k][j] / b1t) / (math.sqrt(vW[k][j] / b2t) + 1e-8)
+                mB[k] = 0.9 * mB[k] + 0.1 * gB[k]
+                vB[k] = 0.999 * vB[k] + 0.001 * (gB[k] ** 2)
+                B[k] -= lr * (mB[k] / b1t) / (math.sqrt(vB[k] / b2t) + 1e-8)
+                mC[k] = 0.9 * mC[k] + 0.1 * gC[k]
+                vC[k] = 0.999 * vC[k] + 0.001 * (gC[k] ** 2)
+                C[k] -= lr * (mC[k] / b1t) / (math.sqrt(vC[k] / b2t) + 1e-8)
+            mBo = 0.9 * mBo + 0.1 * gBo
+            vBo = 0.999 * vBo + 0.001 * (gBo ** 2)
+            Bo -= lr * (mBo / b1t) / (math.sqrt(vBo / b2t) + 1e-8)
+
+            if ep % 20 == 0 or ep == n_epochs:
+                cur_sq = 0.0
+                for x, yt in zip(tx, ty):
+                    pred = Bo + sum(C[k] * max(0.0, B[k] + sum(W[k][j] * x[j] for j in range(d))) for k in range(hidden_width))
+                    cur_sq += (pred - yt) ** 2
+                if cur_sq < best_sq:
+                    best_sq = cur_sq
+                    best_params = ([list(r) for r in W], list(B), list(C), float(Bo))
+
+    W, B, C, Bo = best_params
+
+    def eval_preds(pts: Sequence[List[float]]) -> List[int]:
+        out: List[int] = []
+        for x in pts:
+            pred = Bo + sum(C[k] * max(0.0, B[k] + sum(W[k][j] * x[j] for j in range(d))) for k in range(hidden_width))
+            out.append(int(round(pred * float(SMOOTH_SY))))
+        return out
+
+    tr_preds = eval_preds(tx)
+    ev_preds = eval_preds(ex)
+    tr_errs = [abs(p - y) for p, y in zip(tr_preds, task.train_ys)]
+    ev_errs = [abs(p - y) for p, y in zip(ev_preds, task.eval_ys)]
+    tr_rmse = math.isqrt(sum(e * e for e in tr_errs) // max(1, len(tr_errs)))
+    ev_rmse = math.isqrt(sum(e * e for e in ev_errs) // max(1, len(ev_errs)))
+    ev_mae = sum(ev_errs) // max(1, len(ev_errs))
+    ev_max = max(ev_errs) if ev_errs else 0
+    tr_max = max(tr_errs) if tr_errs else 0
+    mean_ev = sum(task.eval_ys) // max(1, len(task.eval_ys))
+    sst = sum((y - mean_ev) ** 2 for y in task.eval_ys)
+    sse = sum(e * e for e in ev_errs)
+    r2_pm = 1000 - ((1000 * sse) // max(1, sst))
+    return {
+        "train_rmse_milli": int(tr_rmse),
+        "train_max_err_milli": int(tr_max),
+        "unseen_rmse_milli": int(ev_rmse),
+        "unseen_mae_milli": int(ev_mae),
+        "unseen_max_err_milli": int(ev_max),
+        "unseen_r2_permille": int(r2_pm),
+        "training_ops": int(n_restarts * n_epochs * len(tx) * (hidden_width * (d + 2) + 2)),
+    }
+
+
+def run_isolated_phase3_smooth_continuous_episode(
+    task: Phase3SmoothContinuousTask,
+    *,
+    group_name: str,
+    arm_kind: str,  # "single_r1" | "clunity_int_backprop" | "clunity_no_ste" | "float64_mlp_ref"
+    learner_seed: int,
+    include_replay_bundle: bool = False,
+) -> IsolationRunResultV2:
+    t0 = time.perf_counter_ns()
+    hidden_width = 16
+    if arm_kind == "float64_mlp_ref":
+        m = _run_float64_mlp_h16_reference(task, learner_seed=learner_seed, hidden_width=hidden_width, n_epochs=500, n_restarts=2)
+        solved = 1 if (m["train_rmse_milli"] <= 75 and m["train_max_err_milli"] <= 180 and m["unseen_rmse_milli"] <= 85) else 0
+        t1 = time.perf_counter_ns()
+        det_rec = {
+            "cand_unseen_mae_milli": m["unseen_mae_milli"],
+            "cand_unseen_max_err_milli": m["unseen_max_err_milli"],
+            "cand_unseen_r2_permille": m["unseen_r2_permille"],
+            "cand_unseen_rmse_milli": m["unseen_rmse_milli"],
+            "commit_reason": "EXTERNAL_FLOAT64_REFERENCE",
+            "exact_match": solved,
+            "failure_reason": "SOLVED_REF" if solved else "RMSE_OR_MAXERR_EXCEEDED",
+            "family_name": task.family_name,
+            "group_name": group_name,
+            "host_commits_committed": 0,
+            "host_commits_rejected": 0,
+            "host_queries_used": len(task.train_pts),
+            "host_verification_ops": 0,
+            "in_flight_old_pkt_preserved": 0,
+            "old_task_violations": 0,
+            "seed": int(task.seed),
+            "stage_id": task.stage_id,
+            "task_summary": dict(task.task_summary),
+            "train_max_err_milli": m["train_max_err_milli"],
+            "train_rmse_milli": m["train_rmse_milli"],
+            "training_ops": m["training_ops"],
+            "unseen_exact_permille": max(0, m["unseen_r2_permille"]),
+            "unseen_l1_error": m["unseen_mae_milli"] * len(task.eval_pts),
+            "unseen_mae_milli": m["unseen_mae_milli"],
+            "unseen_max_err_milli": m["unseen_max_err_milli"],
+            "unseen_r2_permille": m["unseen_r2_permille"],
+            "unseen_rmse_milli": m["unseen_rmse_milli"],
+            "unseen_total": len(task.eval_pts),
+        }
+        assert_no_floats(det_rec)
+        return IsolationRunResultV2(det_rec, (t1 - t0) // 1000, None)
+
+    is_single = (arm_kind == "single_r1")
+    gp0, lg, old_ct = _build_smooth_continuous_live_graph(task, single_node=is_single, hidden_width=hidden_width)
+    commit_ledger = MutableResourceLedgerV2()
+
+    def ext_inputs_for_pt(pt: Sequence[int]) -> Dict[str, Dict[str, Any]]:
+        if task.dim == 1:
+            return {"IN_X1": {"x1": _signed_bipolar(int(pt[0]))}}
+        return {"IN_X1": {"x1": _signed_bipolar(int(pt[0]))}, "IN_X2": {"x2": _signed_bipolar(int(pt[1]))}}
+
+    # Step 2 live ticks so pre-commit in-flight packet sits in ch_old_pipe
+    live_pts = ((20,), (-16,)) if task.dim == 1 else ((20, -12), (-16, 28))
+    pre_pipe_val = 0
+    acts_all = {nid: "STEP" for nid in gp0.node_ids()}
+    for lpt in live_pts:
+        lg.step_live(ExternalFrameV2(actions=acts_all, external_inputs=ext_inputs_for_pt(lpt)))
+        pre_pipe_val = task.eval_old(lpt)
+
+    focus_map = lg.snapshot.focus_map()
+    snap_clean = make_initial_snapshot_v2(gp0, focus_map)
+    all_nids_sorted = tuple(sorted(gp0.node_ids()))
+
+    episodes_payload: List[Dict[str, Any]] = []
+    train_cases: List[ContractCaseV2] = []
+    uids: List[str] = []
+    for idx, (pt, yt) in enumerate(zip(task.train_pts, task.train_ys)):
+        ext_in = ext_inputs_for_pt(pt)
+        fr = ExternalFrameV2(actions=acts_all, external_inputs=ext_in)
+        uid = f"m4_pr_{idx}"
+        rec = lg.oracle.issue_receipt(
+            receipt_uid=uid,
+            graph_version=lg.gp.graph_version,
+            tick_idx=lg.snapshot.tick_idx,
+            live_step_seq=lg.snapshot.live_step_seq,
+            direction="probe",
+            task_scope="mix_deliver",
+            source_id="N0" if is_single else "OUT_NODE",
+            target_id="OUT_NEW",
+            request_id=f"tr4_{idx}",
+            request_payload=(),
+            observed_value=yt,
+            delivery_ok=True,
+            actual_cost_ops=1,
+        )
+        lg.record_receipt(rec)
+        uids.append(uid)
+        episodes_payload.append({
+            "frames": [serialize_external_frame(fr)],
+            "new_targets": [_serialize_target(0, "OUT_NEW", "out", yt)],
+            "old_targets": [_serialize_target(0, "OUT_OLD", "out", task.eval_old(pt))],
+            "snapshot_json": snap_clean.to_json(),
+        })
+        ext_pairs = tuple((nid, tuple(sorted(d.items()))) for nid, d in sorted(ext_in.items()))
+        train_cases.append(
+            ContractCaseV2(
+                case_id=f"m4_tr_{idx}",
+                init_buckets=tuple((nid, 0) for nid in all_nids_sorted),
+                action_sequence=("STEP",),
+                receiver_id="OUT_NEW",
+                field_name="out",
+                expected_sequence=(yt,),
+                principal_focus=tuple(sorted(focus_map.items())),
+                external_inputs_seq=(ext_pairs,),
+            )
+        )
+
+    if is_single:
+        t_nodes = ("N0",)
+        strat = "r1_coord_expanded"
+        w_caps: Optional[Dict[str, int]] = {"N0": 32}
+        b_caps: Optional[Dict[str, int]] = {"N0": 2048}
+        ne, nr = 1, 1
+        en_ste, use_anc = False, False
+    elif arm_kind == "clunity_int_backprop":
+        t_nodes = tuple(f"H{i + 1}" for i in range(hidden_width)) + ("OUT_NODE",)
+        strat = "bipolar_backprop"
+        w_caps = {f"H{i + 1}": 64 for i in range(hidden_width)}
+        w_caps["OUT_NODE"] = 512
+        b_caps = {f"H{i + 1}": 4096 for i in range(hidden_width)}
+        b_caps["OUT_NODE"] = 262144
+        ne, nr = 500, 2
+        en_ste, use_anc = True, True
+    elif arm_kind == "clunity_no_ste":
+        t_nodes = tuple(f"H{i + 1}" for i in range(hidden_width)) + ("OUT_NODE",)
+        strat = "bipolar_backprop"
+        w_caps = {f"H{i + 1}": 64 for i in range(hidden_width)}
+        w_caps["OUT_NODE"] = 512
+        b_caps = {f"H{i + 1}": 4096 for i in range(hidden_width)}
+        b_caps["OUT_NODE"] = 262144
+        ne, nr = 500, 2
+        en_ste, use_anc = False, True
+    else:
+        raise ValueError(f"Unknown Module 3.4 arm_kind {arm_kind!r}")
+
+    cand_gp, tel, status_msg = _run_isolated_param_worker(
+        gp0=gp0,
+        trainable_nodes=t_nodes,
+        strategy=strat,
+        episodes_payload=episodes_payload,
+        use_old_supervision=True,
+        max_param=512,
+        n_epochs=ne,
+        n_restarts=nr,
+        learner_seed=learner_seed,
+        weight_caps=w_caps,
+        bias_caps=b_caps,
+        enable_gauge_align=False,
+        enable_dead_prune=False,
+        enable_ste_qat=en_ste,
+        use_anchor_init=use_anc,
+        lr_permille=50,
+    )
+
+    pre_pkt = lg.snapshot.buffer_map().get("ch_old_pipe")
+    pipe_drain_ct: List[TaskContractV2] = []
+    if pre_pkt is not None and pre_pkt.fields is not None:
+        pipe_val = int(dict(pre_pkt.fields)["old_out"])
+        case_pkt = InFlightPacket("ch_old_pipe", "H_OLD", "OUT_OLD_PIPE", 2, 0, pre_pkt.fields)
+        drain_ext = tuple((nid, (("x1", BIPOLAR_ZERO),)) for nid in ("IN_X1",) + (("IN_X2",) if task.dim == 2 else ()))
+        if task.dim == 2:
+            drain_ext = (("IN_X1", (("x1", BIPOLAR_ZERO),)), ("IN_X2", (("x2", BIPOLAR_ZERO),)))
+        pipe_drain_ct.append(
+            TaskContractV2(
+                "m4_pipe_drain",
+                "OUT_OLD_PIPE",
+                "out",
+                (
+                    ContractCaseV2(
+                        "m4_pipe_drain_0",
+                        tuple((nid, 0) for nid in all_nids_sorted),
+                        ("STEP",),
+                        "OUT_OLD_PIPE",
+                        "out",
+                        (pipe_val,),
+                        principal_focus=tuple(sorted(focus_map.items())),
+                        external_inputs_seq=(drain_ext,),
+                        channel_init=(case_pkt,),
+                    ),
+                ),
+            )
+        )
+
+    committed = 0
+    rejected = 0
+    pkt_preserved = 0
+    commit_reason = status_msg
+    rmse_cap_gate2 = 75
+    max_err_cap_gate2 = 180
+    if cand_gp is not None:
+        out = validate_and_commit_phase3_param_patch(
+            live_graph=lg,
+            cand_gp=cand_gp,
+            trainable_nodes=t_nodes,
+            old_contracts=list(old_ct) + pipe_drain_ct,
+            new_train_cases=train_cases,
+            evidence_receipt_uids=uids,
+            commit_token=f"p3m4_{task.seed}_{group_name}",
+            proposal_id=f"p3m4_{group_name}",
+            require_exact_new_train=False,
+            new_train_rmse_cap=rmse_cap_gate2,
+            new_train_max_err_cap=max_err_cap_gate2,
+            commit_ledger=commit_ledger,
+        )
+        commit_reason = out.reason
+        if out.status == "Committed":
+            committed = 1
+            if pre_pkt is not None and lg.snapshot.buffer_map().get("ch_old_pipe") == pre_pkt:
+                pkt_preserved = 1
+        else:
+            rejected = 1
+
+    # Step live tick post-commit to verify continuous in-flight pipe + old linear branch
+    x_first = (12,) if task.dim == 1 else (12, -24)
+    res_first = lg.step_live(ExternalFrameV2(actions=acts_all, external_inputs=ext_inputs_for_pt(x_first)))
+    d_first = {d.receiver_id: d.field_dict()["out"] for d in res_first.deliveries}
+    old_viols = 0
+    if d_first["OUT_OLD"] != task.eval_old(x_first):
+        old_viols += 1
+    if d_first.get("OUT_OLD_PIPE") != pre_pipe_val:
+        old_viols += 1
+
+    def _eval_graph_on_pts(gp_eval: GraphProgramV2, pts: Sequence[Tuple[int, ...]], ys: Sequence[int], *, check_old: bool) -> Tuple[int, int, int, int, int]:
+        nonlocal old_viols
+        snap_e = make_initial_snapshot_v2(gp_eval, lg.snapshot.focus_map())
+        errs: List[int] = []
+        acts_e = {nid: "STEP" for nid in gp_eval.node_ids()}
+        for pt, yt in zip(pts, ys):
+            res_e = step_graph(gp_eval, snap_e, ExternalFrameV2(actions=acts_e, external_inputs=ext_inputs_for_pt(pt)))
+            dm = {d.receiver_id: d.field_dict()["out"] for d in res_e.deliveries}
+            errs.append(abs(int(dm["OUT_NEW"]) - int(yt)))
+            if check_old and dm["OUT_OLD"] != task.eval_old(pt):
+                old_viols += 1
+        rmse_v = math.isqrt(sum(e * e for e in errs) // max(1, len(errs)))
+        mae_v = sum(errs) // max(1, len(errs))
+        max_v = max(errs) if errs else 0
+        mean_y = sum(ys) // max(1, len(ys))
+        sst_v = sum((int(y) - mean_y) ** 2 for y in ys)
+        sse_v = sum(e * e for e in errs)
+        r2_v = 1000 - ((1000 * sse_v) // max(1, sst_v))
+        return rmse_v, mae_v, max_v, r2_v, sum(errs)
+
+    tr_rmse, _tr_mae, tr_max, _tr_r2, _tr_l1 = _eval_graph_on_pts(lg.gp, task.train_pts, task.train_ys, check_old=False)
+    ev_rmse, ev_mae, ev_max, ev_r2, ev_l1 = _eval_graph_on_pts(lg.gp, task.eval_pts, task.eval_ys, check_old=True)
+    cand_eval_gp = cand_gp if cand_gp is not None else lg.gp
+    if committed == 1:
+        cev_rmse, cev_mae, cev_max, cev_r2 = ev_rmse, ev_mae, ev_max, ev_r2
+    else:
+        cev_rmse, cev_mae, cev_max, cev_r2, _cev_l1 = _eval_graph_on_pts(cand_eval_gp, task.eval_pts, task.eval_ys, check_old=False)
+
+    solved = 1 if (committed == 1 and tr_rmse <= rmse_cap_gate2 and tr_max <= max_err_cap_gate2 and ev_rmse <= 85 and old_viols == 0 and pkt_preserved == 1) else 0
+    t1 = time.perf_counter_ns()
+    det_rec = {
+        "cand_unseen_mae_milli": cev_mae,
+        "cand_unseen_max_err_milli": cev_max,
+        "cand_unseen_r2_permille": cev_r2,
+        "cand_unseen_rmse_milli": cev_rmse,
+        "commit_reason": commit_reason,
+        "exact_match": solved,
+        "failure_reason": "SOLVED" if (solved and status_msg == "OK") else (status_msg if status_msg != "OK" else commit_reason),
+        "family_name": task.family_name,
+        "group_name": group_name,
+        "host_commits_committed": committed,
+        "host_commits_rejected": rejected,
+        "host_queries_used": len(task.train_pts),
+        "host_verification_ops": int(commit_ledger.verification_ops),
+        "in_flight_old_pkt_preserved": pkt_preserved,
+        "old_task_violations": old_viols,
+        "seed": int(task.seed),
+        "stage_id": task.stage_id,
+        "task_summary": dict(task.task_summary),
+        "train_max_err_milli": tr_max,
+        "train_rmse_milli": tr_rmse,
+        "training_ops": int(tel.get("training_ops", 0)),
+        "unseen_exact_permille": max(0, ev_r2),
+        "unseen_l1_error": ev_l1,
+        "unseen_mae_milli": ev_mae,
+        "unseen_max_err_milli": ev_max,
+        "unseen_r2_permille": ev_r2,
+        "unseen_rmse_milli": ev_rmse,
+        "unseen_total": len(task.eval_pts),
+    }
+    assert_no_floats(det_rec)
+    replay = {"group_name": group_name, "program_json": cand_eval_gp.to_json(), "seed": int(task.seed), "stage_id": task.stage_id} if include_replay_bundle else None
     if replay is not None:
         assert_no_floats(replay)
     return IsolationRunResultV2(det_rec, (t1 - t0) // 1000, replay)

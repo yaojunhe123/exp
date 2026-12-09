@@ -24,6 +24,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `run_native_phase1_3.py`
   - `run_native_phase2.py`
   - `run_native_phase3_backprop.py`
+  - `run_native_phase3_1_continuous.py`
 - `tests/`
   - `test_clunity_ref_v1_acceptance.py` (23 tests)
   - `test_clunity_ref_v2_acceptance.py` (8 tests: Appendix fixture, shared principal, SwitchPrincipal vs RebindDelivery, channel-id drain, mutual cycles, 3-part resume, v1->v2 migration, v2 red-team)
@@ -34,6 +35,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_native_phase1_3.py` (4 tests: AST zero-leak, Stage 6 omitted-receipt & same-principal-patch Gate 2 red-team, Stage 7 equal-net/varying-stress impossibility vs capability, Stage 7 `Unknown` & omitted-receipt red-team)
   - `test_native_phase2.py` (7 tests: AST zero-leak / zero-L*-RPNI / stage-name absence, deep hidden states `m ∈ {4, 5, 8}` + `Cap4` depth-4 ablation, `4×5` mixed-receipt in-node `K=24` vs capacity-triggered physical mitosis `K=8` + in-flight `OUT_PIPE` continuity, hidden-coupling negative control under full & tight budgets, 6-vector Phase 2 commit-gate red-team, P0 duplicate-prefix aliasing + hidden-coupling `K=8` + scope/structure red-team, and P1 packet-preservation vs first-tick old-pipe accuracy ledger regression)
   - `test_native_phase3_backprop.py` (6 tests: AST zero-leak & stage-name absence, 540 randomized interior central finite differences matching `backward_graph_tape`, multi-node fan-out / §1 deduplication / scalar-bipolar bridge / `delay=1` BPTT / multi-bucket gradient isolation, Module 3.1 6-port nonlinear regression, Module 3.2 2-layer native nonlinear ReLU network, and Module 3.3 shared-upstream Gate 1 rejection vs contract-aware stress commit)
+  - `test_native_phase3_1_continuous.py` (6 tests: AST zero-leak & zero-float enforcement across `learner/`, compiled static shadow bit-for-bit equality & `floordiv_net` adjoint, algebraic scaling-gauge quotienting & phantom dead-node pruning, Module 3.2 fresh unseen `8100..8103` extrapolation & ablation, Module 3.4 smooth 1D & 2D nonlinear regression matching `Float64_MLP_H16_Ref` + `OUT_OLD_PIPE` continuity, and Gate 2 precision-contract / Gate 1 old-task red-team rejection)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -55,6 +57,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase3_backprop_deterministic_metrics.json` (`SHA256=60773647E8E3...`, 160 isolated runs across Module 3.1 6-port features `7000..7019`, Module 3.2 2-layer ReLU `7100..7119`, and Module 3.3 dual-contract shared-upstream stress `7200..7219`, `FLOATS=0`)
   - `native_phase3_backprop_runtime_profile.json` (`SHA256=687EBAF478E6...`)
   - `native_phase3_backprop_replay_sample.json` (`SHA256=F8A0848BCE10...`, sample replay bundles from Modules 3.1, 3.2, and 3.3)
+  - `native_phase3_1_continuous_deterministic_metrics.json` (`SHA256=35FC33D6DF8A...`, 260 fresh unseen runs `8000..8319` across Modules 3.1–3.4 + 40 diagnostic regression runs `7000..7119`, `FLOATS=0`)
+  - `native_phase3_1_continuous_runtime_profile.json` (`SHA256=F563D3E2165A...`)
+  - `native_phase3_1_continuous_replay_sample.json` (`SHA256=5F89664285F6...`, sample replay bundles from Modules 3.1–3.4 incl. 1D/2D smooth `floordiv_net` programs)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
 - `native_clunity/`
@@ -80,11 +85,12 @@ python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --wor
 python -B experiments/run_native_phase1_3.py --seed-offset-s6 2000 --seed-offset-s7 3000 --seeds 20 --workers 16
 python -B experiments/run_native_phase2.py --workers 16
 python -B experiments/run_native_phase3_backprop.py --workers 16
+python -B experiments/run_native_phase3_1_continuous.py --workers 16
 ```
 
 ### Verified Artifacts
 
-- `tests`: `67 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 + `6` Native Phase 3 bipolar-backprop tests)
+- `tests`: `73 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 + `6` Native Phase 3 bipolar-backprop + `6` Native Phase 3.1 continuous-fitting tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -105,6 +111,26 @@ python -B experiments/run_native_phase3_backprop.py --workers 16
 - `results/native_phase3_backprop_deterministic_metrics.json` SHA-256 (unseen `7000..7019` 6-port nonlinear features, `7100..7119` 2-layer ReLU, `7200..7219` shared-upstream dual-contract stress = 160 runs): `60773647E8E328A364547E53F4B232534AA8C681A63728D03FF172BF61187346` (`FLOATS=0`; subset `PYTHONHASHSEED=0` == `42` verified `18D6D56E7D4E77A2229B5B4532AEA114D0792469D746DC23DFDFB23AB2F5BF27`)
 - `results/native_phase3_backprop_runtime_profile.json` SHA-256: `687EBAF478E6A92DC0A683CC91AF94D9DED3F38B55054F440C81065DC1F84A0C` (`FLOATS=0`)
 - `results/native_phase3_backprop_replay_sample.json` SHA-256: `F8A0848BCE10150CC38235C3312082824623F9985B3B6D79263D58126E686FDC` (`FLOATS=0`)
+- `results/native_phase3_1_continuous_deterministic_metrics.json` SHA-256 (fresh unseen `8000..8319` Modules 3.1–3.4 [260 runs] + diagnostic `7000..7119` [40 runs] = 300 runs): `35FC33D6DF8A56CD582CE85B9ED828324DC224A52CF58810EF755D2C8F0FC398` (`FLOATS=0`; subset `PYTHONHASHSEED=0` == `42` verified `255B10CE79FDA04D214D8CE90A1619F7EE9714E79A12B313ACF3066369EE3377`)
+- `results/native_phase3_1_continuous_runtime_profile.json` SHA-256: `F563D3E2165A20F70107D990FF46798A116216BB78DD7379102EF6636FF93230` (`FLOATS=0`)
+- `results/native_phase3_1_continuous_replay_sample.json` SHA-256: `5F89664285F6772DB5E9986A0B752D75BC2B7F0B0DEE6FD0108A3F7E552B5110` (`FLOATS=0`)
+
+### Native Phase 3.1 Continuous Nonlinear Function Fitting Summary (260 fresh unseen runs + 40 diagnostic runs, `ABNORMAL_FAILURES=0`)
+
+- **Core Upgrades (`bipolar_backprop.py` via `SCALE=4096`, symmetric `_round_div`, zero floats)**:
+  - Fixed systematic floor-division negative drift (`// 10` -> symmetric `_round_div`), raised fixed-point shadow scale (`SCALE=4096`), added `floordiv_net` forward & adjoint, pre-compiled static shadow evaluator `_compile_static_shadow_graph` / `_compiled_shadow_forward_backward`, algebraic scaling-gauge quotienting `align_homogeneous_gauges`, phantom dead-node & Occam pruning `prune_dead_and_redundant_nodes`, dimensional step-scale inference `_infer_parameter_unit_scales`, and pure-integer AdamW + STE-QAT for high-resolution continuous graphs (`high_res_mode`) alongside fast-forgetting RMSProp (`lr=250‰`) on exact small integer lattices (`not high_res_mode`).
+- **Fresh Unseen Cohort (`8000..8319`, zero hyperparameter tuning on unseen seeds)**:
+  - **Module 3.1 — 6-Port Features (`8000..8019`, 60 runs)**: `Backprop_ParamReviser` **`20/20` solved** (`20` committed, `1000‰`, `l1_med=0`, `cand_l1_med=0`, `ops_med=6,804`, `old_viol=0`) vs `R1_Coord_Expanded` (`4/20`, `213‰`, `cand_l1_med=533`) and `R1_Coord_Frozen` (`2/20`, `115‰`, `cand_l1_med=1572`).
+  - **Module 3.2 — 2-Layer ReLU + Gauge/Prune Ablation (`8100..8119`, 80 runs)**: `SingleNode_R1_Coord` (`0/20`, `108‰`), `TwoLayer_FrozenHidden_R1` (`0/20`, `48‰`), `TwoLayer_Backprop_NoGaugePrune` (`16/20`, `19` committed, `905‰`, `ops_med=300,500`, `pkt_pres=19`), `TwoLayer_BipolarBackprop` (**`17/20` solved**, **`20/20` committed**, **`948‰` unseen**, **`cand_l1_med=0`**, **`ops_med=55,250`** — 5.4× fewer ops, **`pkt_pres=20`**, `old_viol=0`; remaining 3/20 exact-train commits differ slightly on unseen `[-5,5]^2` corners).
+  - **Module 3.3 — Shared-Upstream Dual-Contract (`8200..8219`, 40 runs)**: `Unconstrained_NewOnly_Backprop` (`0/20`, `20/20` Gate 1 rejected, `old_viol=0`) vs `ContractAware_BipolarBackprop` (**`20/20` solved**, `1000‰`, `pkt_pres=20`, `old_viol=0`).
+  - **Module 3.4 — Smooth 1D & 2D Continuous Nonlinear Fitting vs `Float64_MLP_H16_Ref` (`8300..8319`, 80 runs, precision Gate 2 `RMSE <= 75‰, MaxErr <= 180‰` + full `check_and_commit` Gate 1/3/4 on `H_OLD` & `ch_old_pipe`)**:
+    - `SingleNode_R1_Coord`: `0/20` solved (`rmse_med=432`, `mae_med=371`, `max_med=806`, `r2_med=-67‰`).
+    - `CLUnity_2Layer_H16_NoSTE`: `20/20` solved (`20/20` committed, `rmse_med=25`, `mae_med=18`, `max_med=67`, `r2_med=996‰`, `tr_rmse=23`, `pkt_pres=20`, `old_viol=0`).
+    - `CLUnity_2Layer_H16_IntBackprop`: **`20/20` solved** (`20/20` committed, **`rmse_med=25`**, **`mae_med=18`**, **`max_med=67`**, **`r2_med=996‰`**, `tr_rmse=22`, **`pkt_pres=20`**, `old_viol=0`).
+    - `Float64_MLP_H16_Ref` (external float reference): `20/20` solved (`rmse_med=21`, `mae_med=15`, `max_med=59`, `r2_med=997‰`, `tr_rmse=20`). Pure-integer CLUnity tracks continuous Float64 MLP within `4/1000` median RMSE (`R² = 0.996` vs `0.997`) while preserving live in-flight `OUT_OLD_PIPE` packets and immutable old linear contracts.
+- **Diagnostic Before/After Cohort (`7000..7019` & `7100..7119`, 40 runs)**:
+  - `Diag_M3.1 (7000..7019)`: `19/20` solved (`950‰`, `cand_l1_med=0`).
+  - `Diag_M3.2 (7100..7119)`: **`20/20` solved** (`20/20` committed, **`1000‰`**, `cand_l1_med=0` — up from `7/20` in frozen Phase 3).
 
 ### Native Phase 3 Pure-Integer Bipolar Backpropagation Summary (160 runs, `ABNORMAL_FAILURES=0`)
 

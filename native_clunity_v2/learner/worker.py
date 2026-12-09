@@ -1343,6 +1343,15 @@ def _run_param_backprop_patch_worker(init: Mapping[str, Any]) -> int:
     n_restarts = int(init.get("n_restarts", 4))
     learner_seed = int(init.get("learner_seed", 1))
     allow_readout_fit = int(init.get("allow_readout_op_fit", 0)) != 0
+    raw_wc = init.get("weight_caps")
+    weight_caps = {str(k): int(v) for k, v in raw_wc.items()} if isinstance(raw_wc, Mapping) else None
+    raw_bc = init.get("bias_caps")
+    bias_caps = {str(k): int(v) for k, v in raw_bc.items()} if isinstance(raw_bc, Mapping) else None
+    enable_gauge_align = int(init.get("enable_gauge_align", 1)) != 0
+    enable_dead_prune = int(init.get("enable_dead_prune", 1)) != 0
+    enable_ste_qat = int(init.get("enable_ste_qat", 1)) != 0
+    use_anchor_init = int(init.get("use_anchor_init", 0)) != 0
+    lr_permille = int(init["lr_permille"]) if init.get("lr_permille") is not None else None
 
     def _parse_targ(raw_t: Mapping[str, Any]) -> SupervisionTarget:
         tv = raw_t["target_value"]
@@ -1395,14 +1404,16 @@ def _run_param_backprop_patch_worker(init: Mapping[str, Any]) -> int:
             )
             search_ops += s_ops
         else:
+            wc_t = weight_caps.get(target_nid, max_param) if weight_caps is not None else max_param
+            bc_t = bias_caps.get(target_nid, max_param) if bias_caps is not None else max_param
             b_val, w_vec, op_sel, th_sel, _err_c, s_ops = fit_single_node_coord_expanded(
                 samples,
                 port_names,
                 allowed_ops=("net",),
-                w_min=-max_param,
-                w_max=max_param,
-                b_min=-max_param,
-                b_max=max_param,
+                w_min=-wc_t,
+                w_max=wc_t,
+                b_min=-bc_t,
+                b_max=bc_t,
                 max_iters=20,
             )
             search_ops += s_ops
@@ -1492,6 +1503,13 @@ def _run_param_backprop_patch_worker(init: Mapping[str, Any]) -> int:
             n_epochs=n_epochs,
             n_restarts=n_restarts,
             learner_seed=learner_seed,
+            weight_caps=weight_caps,
+            bias_caps=bias_caps,
+            enable_gauge_align=enable_gauge_align,
+            enable_dead_prune=enable_dead_prune,
+            enable_ste_qat=enable_ste_qat,
+            use_anchor_init=use_anchor_init,
+            lr_permille=lr_permille,
         )
         cand_gp = res_bp.candidate_gp
         tel = {
