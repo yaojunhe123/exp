@@ -250,7 +250,7 @@ class ProjectionRule:
     """Pure-data deterministic exit readout rule π_ν(z) (zero closures!)."""
 
     field_name: str
-    op: str  # "bipolar" | "net" | "pos" | "neg" | "stress" | "floordiv_net" | "mod_net" | "linear_net" | "const_bipolar"
+    op: str  # "bipolar" | "net" | "pos" | "neg" | "stress" | "relu_pos" | "abs_net" | "net_ge" | "floordiv_net" | "mod_net" | "linear_net" | "const_bipolar"
     param_a: int = 1
     param_b: int = 0
     result_kind: str = "scalar"  # "bipolar" | "scalar"
@@ -264,6 +264,9 @@ class ProjectionRule:
             "pos",
             "neg",
             "stress",
+            "relu_pos",
+            "abs_net",
+            "net_ge",
             "floordiv_net",
             "mod_net",
             "linear_net",
@@ -292,6 +295,12 @@ class ProjectionRule:
             return z.neg
         if self.op == "stress":
             return z.stress
+        if self.op == "relu_pos":
+            return z.pos - z.stress
+        if self.op == "abs_net":
+            return z.pos + z.neg - 2 * z.stress
+        if self.op == "net_ge":
+            return 1 if z.net >= self.param_a else 0
         if self.op == "floordiv_net":
             return z.net // self.param_a
         if self.op == "mod_net":
@@ -335,7 +344,7 @@ class InputCondSpec:
     """
 
     slot_id: str
-    op: str  # "presence" | "net_mod" | "net_map" | "pos_mod" | "stress_ge" | "bipolar_eq_zero" | "exact_net"
+    op: str  # "presence" | "net_mod" | "net_map" | "pos_mod" | "stress_ge" | "bipolar_eq_zero" | "exact_net" | "net_ge"
     param: int = 2
     value_map: Tuple[Tuple[int, int], ...] = ()  # sorted (val, class_id) pairs for "net_map"
     absent_class: int = -1
@@ -343,7 +352,7 @@ class InputCondSpec:
     cond_cost: int = 1
 
     def __post_init__(self) -> None:
-        valid = ("presence", "net_mod", "net_map", "pos_mod", "stress_ge", "bipolar_eq_zero", "exact_net")
+        valid = ("presence", "net_mod", "net_map", "pos_mod", "stress_ge", "bipolar_eq_zero", "exact_net", "net_ge")
         if self.op not in valid:
             raise ValueError(f"Invalid InputCondSpec.op: {self.op!r}")
         require_exact_int(self.param, "param")
@@ -372,6 +381,8 @@ class InputCondSpec:
             stress_v = 0
             is_zero = net_v == 0
 
+        if self.op == "net_ge":
+            return 1 if net_v >= self.param else 0
         if self.op == "net_mod":
             return net_v % self.param
         if self.op == "pos_mod":
@@ -425,6 +436,13 @@ class InputCondSpec:
                 classes.update((0, 1))
             else:
                 classes.add(0)
+        elif self.op == "net_ge":
+            if net_hi < self.param:
+                classes.add(0)
+            elif net_lo >= self.param:
+                classes.add(1)
+            else:
+                classes.update((0, 1))
         elif self.op == "bipolar_eq_zero":
             classes.update((0, 1))
         elif self.op == "net_map":
