@@ -72,10 +72,11 @@ class NativeEnvTaskV2:
     env_secret_readings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     env_secret_readings_t1: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     task_summary: Mapping[str, Any] = field(default_factory=dict)
+    max_symbols: Optional[int] = None
 
     def public_spec(self) -> Dict[str, Any]:
         """Purely public specification passed to isolated child worker (zero secrets/seed/stage_id!)."""
-        return {
+        spec: Dict[str, Any] = {
             "actions": list(self.actions),
             "candidate_relations": [c.to_json() for c in self.candidate_relations],
             "has_sequence_actions": 1 if self.seq_trans is not None else 0,
@@ -87,6 +88,9 @@ class NativeEnvTaskV2:
             "query_bounds": {k: [v[0], v[1]] for k, v in sorted(self.query_bounds.items())},
             "registered_env_receivers": [r.to_json() for r in self.registered_env_receivers],
         }
+        if self.max_symbols is not None:
+            spec["max_symbols"] = int(self.max_symbols)
+        return spec
 
     def run_episode_with_env(
         self, steps: Sequence[Mapping[str, Any]]
@@ -263,7 +267,9 @@ class NativeEnvTaskV2:
                     ),
                 )
                 total_eval_steps += 2
-                if any(o.stress > 0 for o in s0.node_observations) or any(o.stress > 0 for o in s1.node_observations):
+                if any(o.stress > 0 for o in s0.node_observations):
+                    nonzero_stress_steps += 1
+                if any(o.stress > 0 for o in s1.node_observations):
                     nonzero_stress_steps += 1
 
                 if self.env_secret_readings_t1:
@@ -826,4 +832,38 @@ def generate_stage_task_v2(stage_id: str, seed: int) -> NativeEnvTaskV2:
             "w_ord": w_ord,
             "w_pr": w_pr,
         },
+    )
+
+
+def generate_stage5b_decoupled_v2(
+    seed: int,
+    *,
+    max_symbols: int = 140,
+    max_queries: int = 120,
+) -> NativeEnvTaskV2:
+    """Phase 1.2 symbol-budget-matched Stage 5B task isolating pure scheduler ranking vs probe selection."""
+    base = generate_stage_task_v2("stage5b_bipolar_confluence_seq", seed)
+    return NativeEnvTaskV2(
+        stage_id="stage5b_decoupled_stress",
+        seed=base.seed,
+        actions=base.actions,
+        input_ports_spec=base.input_ports_spec,
+        query_bounds=base.query_bounds,
+        eval_bounds=base.eval_bounds,
+        output_min=base.output_min,
+        output_max=base.output_max,
+        max_queries=max_queries,
+        max_episode_len=base.max_episode_len,
+        candidate_relations=base.candidate_relations,
+        registered_env_receivers=base.registered_env_receivers,
+        stateless_fn=base.stateless_fn,
+        seq_alphabet=base.seq_alphabet,
+        seq_init_state=base.seq_init_state,
+        seq_trans=base.seq_trans,
+        seq_state_out=base.seq_state_out,
+        seq_bipolar_out_fn=base.seq_bipolar_out_fn,
+        env_secret_readings=base.env_secret_readings,
+        env_secret_readings_t1=base.env_secret_readings_t1,
+        task_summary=dict(base.task_summary, max_symbols=max_symbols),
+        max_symbols=max_symbols,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import pathlib
@@ -162,6 +163,328 @@ def _bipolar_pool_for_port(lo: int, hi: int) -> List[Bipolar]:
     if not pts:
         pts.append(BIPOLAR_ZERO)
     return pts
+
+
+def _det_hash_idx(tag: str, salt: int, bound: int) -> int:
+    digest = hashlib.sha256(f"{salt}|{tag}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % max(1, bound)
+
+
+def _det_bipolar_for_prefix_step(
+    learner_seed: int,
+    pref: Tuple[str, ...],
+    step_idx: int,
+    bp_cands: Sequence[Bipolar],
+) -> Bipolar:
+    tag = ",".join(pref) + f"#{step_idx}"
+    return bp_cands[_det_hash_idx(tag, learner_seed, len(bp_cands))]
+
+
+def _det_suffix_for_edge(
+    learner_seed: int,
+    base_pref: Tuple[str, ...],
+    a_edge: str,
+    attempt_idx: int,
+    alpha: Tuple[str, ...],
+) -> Tuple[str, ...]:
+    prefix_tag = ",".join(base_pref) + f"|{a_edge}|{attempt_idx}"
+    slen = 1 + _det_hash_idx(prefix_tag + "|len", learner_seed, 3)
+    return tuple(alpha[_det_hash_idx(prefix_tag + f"|s{j}", learner_seed, len(alpha))] for j in range(slen))
+
+
+def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
+    """Online interactive learner receiving live tick receipts, probing candidates, & proposing `check_and_commit`."""
+    gp = GraphProgramV2.from_json(init["initial_program_json"])
+    snap = LiveSnapshotV2.from_json(init["initial_snapshot_json"])
+    scheduler = str(init["scheduler"])
+    allow_post_init_switch = int(init.get("allow_post_init_principal_switch", 1)) != 0
+    pr_delay = int(init.get("pr_delay", 0))
+    probes_remaining = int(init.get("max_probes", 36))
+    rng = int(init["learner_seed"]) & ((1 << 64) - 1)
+
+    prog0 = gp.node_program("N0")
+    all_port_names = tuple(p.port_id for p in prog0.input_ports)
+    cand_targets = tuple(cr.target_id for cr in gp.candidate_relations)
+    pr_slot = gp.candidate_relations[0].permitted_routes[0].target_slot if gp.candidate_relations else "p_in"
+
+    cur_pr: Optional[str] = snap.focus_map().get("N0")
+    committed_once = False
+    switched_last_commit = False
+    ticks_since_commit = 0
+    prev_env_map: Optional[Dict[str, Bipolar]] = None
+
+    # Active episode hypothesis rows after last anomaly/mismatch: (x_ord, env_map, target_y, receipt_uid)
+    active_rows: List[Tuple[Bipolar, Dict[str, Bipolar], int, str]] = []
+    # Historical rows across all ticks for Residual scoring
+    hist_rows: List[Tuple[Bipolar, Dict[str, Bipolar], int]] = []
+    perturbed_targets: Set[str] = set()
+    cand_probe_cnt: Dict[str, int] = {t: 0 for t in cand_targets}
+    search_ops = 0
+    nonzero_stress_practice = 0
+
+    def _fit_all_candidates(
+        rows: Sequence[Tuple[Bipolar, Dict[str, Bipolar], int, str]],
+    ) -> Dict[str, Tuple[int, int, Tuple[int, ...]]]:
+        nonlocal search_ops
+        out_scores: Dict[str, Tuple[int, int, Tuple[int, ...]]] = {}
+        for t in cand_targets:
+            samples_t = [({"x_ord": xr, pr_slot: env_r[t]}, yr) for xr, env_r, yr, _ in rows]
+            bq, wq, _op, _th, err_cnt, sops = fit_r1_bucket(samples_t, all_port_names, allowed_ops=("net",))
+            search_ops += sops
+            out_scores[t] = (err_cnt, bq, wq)
+        return out_scores
+
+    def _pick_probe_target(
+        zero_err: Sequence[str],
+        scores: Mapping[str, Tuple[int, int, Tuple[int, ...]]],
+        eff_env: Mapping[str, Bipolar],
+        x_t: Bipolar,
+    ) -> Optional[str]:
+        nonlocal rng
+        pool = [t for t in zero_err if t not in perturbed_targets]
+        if not pool:
+            pool = [t for t in cand_targets if t not in perturbed_targets]
+        if not pool:
+            return None
+        if scheduler == "Uniform":
+            rng = lcg_next(rng)
+            return pool[(rng >> 16) % len(pool)]
+        if scheduler == "Uncertainty":
+            return min(pool, key=lambda t: (cand_probe_cnt[t], t))
+        if scheduler == "Residual":
+            hist_err: Dict[str, int] = {}
+            for t in pool:
+                _, bq, wq = scores[t]
+                err_h = 0
+                for hx, henv, hy in hist_rows[-16:]:
+                    pred_h = bq + wq[0] * hx.net + wq[1] * henv[t].net
+                    if pred_h != hy:
+                        err_h += 1
+                hist_err[t] = err_h
+            return min(pool, key=lambda t: (-hist_err[t], cand_probe_cnt[t], t))
+        if scheduler == "Conflict":
+            return min(pool, key=lambda t: (-eff_env[t].stress, -(eff_env[t].pos + eff_env[t].neg), t))
+        # Stress: highest predicted confluence stress `τ_fwd = min(P, N)` against current x_t
+        def _pred_stress(t: str) -> Tuple[int, int]:
+            _, bq, wq = scores[t]
+            bz = signed_to_bipolar(bq)
+            wx = signed_to_bipolar(wq[0])
+            wp = signed_to_bipolar(wq[1])
+            tot = bz.add(wx.mul(x_t)).add(wp.mul(eff_env[t]))
+            opp = x_t.pos * eff_env[t].neg + x_t.neg * eff_env[t].pos
+            return (tot.stress, opp)
+
+        return max(pool, key=lambda t: (_pred_stress(t)[0], _pred_stress(t)[1], t))
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        msg = json.loads(line)
+        if msg.get("cmd") == "done":
+            break
+        if msg.get("cmd") != "live_tick":
+            continue
+
+        tick_idx = int(msg["tick_idx"])
+        x_t = Bipolar.from_json(msg["x_ord"])
+        raw_env_t = msg["env_readings"]
+        env_t: Dict[str, Bipolar] = {eid: Bipolar.from_json(fmap["p_val"]) for eid, fmap in raw_env_t.items()}
+        obs_y = int(msg["observed_main"])
+        deliv_ok = int(msg["delivery_ok"]) != 0
+        rcpt_uid = str(msg["receipt_uid"])
+        probes_remaining = int(msg["probes_remaining"])
+
+        if pr_delay == 0:
+            eff_env = env_t
+            has_live_sample = True
+        else:
+            eff_env = prev_env_map if prev_env_map is not None else {eid: BIPOLAR_ZERO for eid in cand_targets}
+            has_live_sample = prev_env_map is not None
+        prev_env_map = env_t
+
+        if committed_once:
+            ticks_since_commit += 1
+
+        # Record live practice forward stress
+        prog_cur = gp.node_program("N0")
+        b_cur = prog_cur.bias[0]
+        w_cur = prog_cur.weights[0]
+        p_cur = eff_env[cur_pr] if (cur_pr is not None and cur_pr in eff_env) else BIPOLAR_ZERO
+        if b_cur.add(w_cur[0].mul(x_t)).add(w_cur[1].mul(p_cur)).stress > 0:
+            nonzero_stress_practice += 1
+
+        hist_rows.append((x_t, eff_env, obs_y))
+
+        # Ignore only the single channel-drain warmup tick immediately following a delayed principal switch
+        if committed_once and deliv_ok:
+            sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if committed_once and switched_last_commit and pr_delay > 0 and ticks_since_commit <= pr_delay:
+            sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if pr_delay > 0 and not has_live_sample:
+            sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        # Reset hypothesis rows on any post-commit mismatch!
+        if not committed_once:
+            if not active_rows:
+                active_rows.append((x_t, eff_env, obs_y, rcpt_uid))
+        elif not deliv_ok:
+            active_rows = [(x_t, eff_env, obs_y, rcpt_uid)]
+            perturbed_targets.clear()
+
+        can_switch = (not committed_once) or allow_post_init_switch
+        if can_switch:
+            scores = _fit_all_candidates(active_rows)
+            while probes_remaining > 0:
+                zero_err = [t for t in cand_targets if scores[t][0] == 0]
+                if len(zero_err) == 1 and zero_err[0] in perturbed_targets:
+                    break
+                pick_t = _pick_probe_target(zero_err, scores, eff_env, x_t)
+                if pick_t is None:
+                    break
+                pmsg = {"cmd": "probe_perturb", "delta": [2, 0], "target_id": pick_t, "x_ord": x_t.to_json()}
+                sys.stdout.write(json.dumps(pmsg, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                presp = json.loads(sys.stdin.readline())
+                probes_remaining = int(presp.get("probes_remaining", probes_remaining))
+                if not presp.get("ok"):
+                    break
+                cand_probe_cnt[pick_t] += 1
+                perturbed_targets.add(pick_t)
+                p_env = {eid: Bipolar.from_json(fm["p_val"]) for eid, fm in presp["env_readings"].items()}
+                p_y = int(presp["observed_y"])
+                p_uid = str(presp["receipt_uid"])
+                active_rows.append((x_t, p_env, p_y, p_uid))
+                scores = _fit_all_candidates(active_rows)
+
+            zero_err = [t for t in cand_targets if scores[t][0] == 0]
+            best_t = (
+                zero_err[0]
+                if zero_err
+                else min(cand_targets, key=lambda t: (scores[t][0], 0 if t in perturbed_targets else 1, t))
+            )
+
+            # Ensure >= 2 distinct x_ord.net values so (b, w_ord, w_pr) is uniquely pinned!
+            uniq_x_nets = {xr.net for xr, _, _, _ in active_rows}
+            if len(uniq_x_nets) < 2 and probes_remaining > 0:
+                x2 = Bipolar(4, 0) if x_t.net <= 0 else Bipolar(0, 4)
+                pmsg2 = {"cmd": "probe_perturb", "delta": [2, 0], "target_id": best_t, "x_ord": x2.to_json()}
+                sys.stdout.write(json.dumps(pmsg2, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                presp2 = json.loads(sys.stdin.readline())
+                probes_remaining = int(presp2.get("probes_remaining", probes_remaining))
+                if presp2.get("ok"):
+                    cand_probe_cnt[best_t] += 1
+                    perturbed_targets.add(best_t)
+                    p_env2 = {eid: Bipolar.from_json(fm["p_val"]) for eid, fm in presp2["env_readings"].items()}
+                    p_y2 = int(presp2["observed_y"])
+                    p_uid2 = str(presp2["receipt_uid"])
+                    active_rows.append((x2, p_env2, p_y2, p_uid2))
+                    scores = _fit_all_candidates(active_rows)
+                    zero_err = [t for t in cand_targets if scores[t][0] == 0]
+                    if zero_err:
+                        best_t = zero_err[0]
+
+            err_b, bq, wq = scores[best_t]
+            cand_gp = _update_node_n0_weights(gp, bq, wq)
+            q_claim = ["N0", f"causal_verified_{cur_pr}_to_{best_t}"] if (cur_pr is not None and cur_pr != best_t) else None
+            drain_pol = {f"ch_{cur_pr}_to_N0": "drain_discard"} if (cur_pr is not None and cur_pr != best_t) else {}
+            cmsg = {
+                "assert_zero_error_on_receipts": 1 if err_b == 0 else 0,
+                "candidate_program_json": cand_gp.to_json(),
+                "cmd": "propose_commit",
+                "draining_channel_policies": drain_pol,
+                "evidence_receipt_uids": [uid for _, _, _, uid in active_rows],
+                "proposed_principal_focus": {"H_OLD": None, "N0": best_t},
+                "qualitative_transition_claim": q_claim,
+            }
+            sys.stdout.write(json.dumps(cmsg, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            cresp = json.loads(sys.stdin.readline())
+            if cresp.get("ok"):
+                switched_last_commit = (best_t != cur_pr)
+                gp = cand_gp
+                cur_pr = best_t
+                committed_once = True
+                ticks_since_commit = 0
+        else:
+            # Fixed-Principal Refit Baseline: principal cannot leave cur_pr, refit weights on recent mismatches
+            samples_fix = [({"x_ord": hx, pr_slot: henv[cur_pr]}, hy) for hx, henv, hy in hist_rows[-8:]]
+            bq, wq, _op, _th, _err, sops = fit_r1_bucket(samples_fix, all_port_names, allowed_ops=("net",))
+            search_ops += sops
+            cand_gp = _update_node_n0_weights(gp, bq, wq)
+            cmsg = {
+                "assert_zero_error_on_receipts": 0,
+                "candidate_program_json": cand_gp.to_json(),
+                "cmd": "propose_commit",
+                "draining_channel_policies": {},
+                "evidence_receipt_uids": [rcpt_uid],
+                "proposed_principal_focus": {"H_OLD": None, "N0": cur_pr},
+                "qualitative_transition_claim": None,
+            }
+            sys.stdout.write(json.dumps(cmsg, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            cresp = json.loads(sys.stdin.readline())
+            if cresp.get("ok"):
+                switched_last_commit = False
+                gp = cand_gp
+                ticks_since_commit = 0
+
+        sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+        sys.stdout.flush()
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "cmd": "submit_online",
+                "telemetry": {
+                    "nonzero_stress_practice_steps": nonzero_stress_practice,
+                    "reported_search_ops": search_ops,
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
+def _update_node_n0_weights(gp: GraphProgramV2, bq: int, wq: Tuple[int, ...]) -> GraphProgramV2:
+    p_n0 = gp.node_program("N0")
+    new_n0 = NodeProgram(
+        p_n0.program_id,
+        gp.graph_version + 1,
+        p_n0.num_buckets,
+        p_n0.capacity_limit,
+        0,
+        p_n0.actions,
+        p_n0.input_ports,
+        (signed_to_bipolar(bq),) + p_n0.bias[1:],
+        (tuple(signed_to_bipolar(wv) for wv in wq),) + p_n0.weights[1:],
+        p_n0.input_conds,
+        p_n0.transitions,
+        p_n0.output_fields,
+    )
+    new_progs = tuple(new_n0 if p.program_id == p_n0.program_id else p for p in gp.programs)
+    return GraphProgramV2(
+        format_version=2,
+        graph_version=gp.graph_version + 1,
+        programs=new_progs,
+        node_to_program=gp.node_to_program,
+        candidate_relations=gp.candidate_relations,
+        delivery_contracts=gp.delivery_contracts,
+        receivers=gp.receivers,
+        certified_cycles=gp.certified_cycles,
+    )
 
 
 def _predict_stress_and_err_for_x(gp: GraphProgramV2, x_dict: Mapping[str, Any], pr_tgt: Optional[str]) -> Tuple[int, int]:
@@ -448,13 +771,18 @@ def main() -> int:
     if init.get("cmd") != "init":
         return 1
 
+    if init.get("mode") == "online_drift":
+        return _run_online_drift_worker(init)
+
     pub = init["public_spec"]
     scheduler = str(init["scheduler"])
+    active_stress_probe = int(init.get("active_stress_probe", 0)) != 0
     max_buckets = int(init["max_buckets"])
     init_buckets = int(init.get("init_buckets", 1))
     allow_quotient_merge = int(init["allow_quotient_merge"]) != 0
     allow_structural_growth = int(init["allow_structural_growth"]) != 0
-    rng = int(init["learner_seed"]) & ((1 << 64) - 1)
+    learner_seed_const = int(init["learner_seed"]) & ((1 << 64) - 1)
+    rng = learner_seed_const
 
     actions = tuple(str(a) for a in pub["actions"])
     port_specs = tuple(PortSpec.from_json(p) for p in pub["input_ports"])
@@ -466,6 +794,7 @@ def main() -> int:
     max_queries = int(pub["max_queries"])
     max_ep_len = int(pub["max_episode_len"])
     is_stateless = int(pub["has_sequence_actions"]) == 0
+    symbols_remaining: Optional[int] = None if pub.get("max_symbols") is None else int(pub["max_symbols"])
 
     ext_port_names = tuple(p.port_id for p in port_specs if p.accepts_external)
     all_port_names = tuple(p.port_id for p in port_specs)
@@ -476,7 +805,7 @@ def main() -> int:
     seen_ep_keys: Set[Any] = set()
 
     def query_env(steps_dicts: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Tuple[int, ...], Tuple[Any, ...]]]:
-        nonlocal queries_remaining
+        nonlocal queries_remaining, symbols_remaining
         key = tuple(
             (
                 str(s["action"]),
@@ -492,11 +821,15 @@ def main() -> int:
             return ep_cache[key]
         if queries_remaining <= 0:
             return None
+        if symbols_remaining is not None and len(steps_dicts) > symbols_remaining:
+            return None
         msg = {"cmd": "query", "steps": list(steps_dicts)}
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         resp = json.loads(sys.stdin.readline())
         queries_remaining = int(resp.get("queries_remaining", queries_remaining - 1))
+        if resp.get("symbols_remaining") is not None:
+            symbols_remaining = int(resp["symbols_remaining"])
         if not resp.get("ok"):
             return None
         outs = tuple(int(v) for v in resp["outputs"])
@@ -654,27 +987,43 @@ def main() -> int:
             lo, hi = q_bounds[p0.port_id]
             bp_cands = _bipolar_pool_for_port(lo, hi)
 
-        def make_step_list(pref: Tuple[str, ...], rng_loc: int, bias_hint: int = 0, use_stress: bool = False) -> Tuple[List[Dict[str, Any]], int]:
+        def make_step_list(
+            pref: Tuple[str, ...], rng_loc: int, q_hint: int = 0, use_stress: bool = False
+        ) -> Tuple[List[Dict[str, Any]], int]:
             out_s: List[Dict[str, Any]] = []
-            for sym in list(pref) + ["READ"]:
+            prog_cur = gp.node_program("N0")
+            b_hint = prog_cur.bias[q_hint] if q_hint < len(prog_cur.bias) else BIPOLAR_ZERO
+            w_hint = prog_cur.weights[q_hint][0] if (q_hint < len(prog_cur.weights) and prog_cur.weights[q_hint]) else BIPOLAR_ZERO
+            for s_i, sym in enumerate(list(pref) + ["READ"]):
                 in_d: Dict[str, Any] = {}
                 if has_bip_ext:
                     pid = next(iter(pmap))
-                    if use_stress and bias_hint != 0:
-                        # Prefer opposing-pole Bipolar inputs to maximize expected confluence stress!
-                        cand_b = max(bp_cands, key=lambda b: (b.pos + b.neg, 1 if (b.pos > 0 and b.neg > 0) else 0))
+                    if use_stress and active_stress_probe:
+                        # Only enabled in dedicated StressProbe arm: maximize predicted confluence stress!
+                        cand_b = max(
+                            bp_cands,
+                            key=lambda b: (
+                                b_hint.add(w_hint.mul(b)).stress,
+                                b.pos + b.neg,
+                                1 if (b.pos > 0 and b.neg > 0) else 0,
+                                b.pos,
+                            ),
+                        )
                         in_d[pid] = cand_b.to_json()
+                    elif symbols_remaining is not None:
+                        # Phase 1.2 decoupled mode: exact deterministic prefix-step-keyed external input
+                        in_d[pid] = _det_bipolar_for_prefix_step(learner_seed_const, pref, s_i, bp_cands).to_json()
                     else:
                         rng_loc = lcg_next(rng_loc)
                         in_d[pid] = bp_cands[(rng_loc >> 16) % len(bp_cands)].to_json()
                 out_s.append({"action": sym, "inputs": in_d, "principal": None})
             return out_s, rng_loc
 
-        def query_seq_probe(pref: Tuple[str, ...], use_stress: bool = False, bias_h: int = 0) -> Optional[Tuple[int, ...]]:
+        def query_seq_probe(pref: Tuple[str, ...], use_stress: bool = False, q_h: int = 0) -> Optional[Tuple[int, ...]]:
             nonlocal rng
             if len(pref) + 1 > max_ep_len:
                 return None
-            st_list, rng = make_step_list(pref, rng, bias_h, use_stress)
+            st_list, rng = make_step_list(pref, rng, q_h, use_stress)
             res = query_env(st_list)
             return None if res is None else res[0]
 
@@ -690,55 +1039,47 @@ def main() -> int:
         tick_counter = 0
         stalled_rounds = 0
         last_round_revised = True
-        while queries_remaining > 0 and tick_counter < 240:
+        while queries_remaining > 0 and (symbols_remaining is None or symbols_remaining >= 2) and tick_counter < 240:
             tick_counter += 1
             before_eps = len(episodes)
             ranked_edges = _rank_edges_by_scheduler(scheduler, ev, active_buckets, alpha, tick_counter)
             batch_probed = 0
             eff_sched = "Uniform" if (tick_counter % 5 == 4) else scheduler
             for q_src, a_edge in ranked_edges:
-                if batch_probed >= 4 or queries_remaining <= 0:
+                if batch_probed >= 4 or queries_remaining <= 0 or (symbols_remaining is not None and symbols_remaining < 2):
                     break
                 if q_src not in ev.access_prefix_by_bucket:
                     continue
                 base_pref = ev.access_prefix_by_bucket[q_src]
-                bias_h = gp.node_program("N0").bias[q_src].net
                 cand1 = base_pref + (a_edge,)
                 if len(cand1) + 1 <= max_ep_len:
                     before_c = len(episodes)
-                    r_q = query_seq_probe(cand1, use_stress=(eff_sched == "Stress"), bias_h=bias_h)
+                    r_q = query_seq_probe(cand1, use_stress=(eff_sched == "Stress" and active_stress_probe), q_h=q_src)
                     if r_q is not None and len(episodes) > before_c:
                         batch_probed += 1
                         continue
-                for _ in range(3):
-                    rng = lcg_next(rng)
-                    suf_len = 1 + ((rng >> 16) % 3)
-                    suf = []
-                    for _ in range(suf_len):
-                        rng = lcg_next(rng)
-                        suf.append(alpha[(rng >> 16) % len(alpha)])
-                    cand2 = base_pref + (a_edge,) + tuple(suf)
+                for att_i in range(3):
+                    suf = _det_suffix_for_edge(learner_seed_const, base_pref, a_edge, att_i, alpha)
+                    cand2 = base_pref + (a_edge,) + suf
                     if len(cand2) + 1 <= max_ep_len:
                         before_c = len(episodes)
-                        r_q2 = query_seq_probe(cand2, use_stress=(eff_sched == "Stress"), bias_h=bias_h)
+                        r_q2 = query_seq_probe(cand2, use_stress=(eff_sched == "Stress" and active_stress_probe), q_h=q_src)
                         if r_q2 is None:
                             break
                         if len(episodes) > before_c:
                             batch_probed += 1
                             break
 
-            if batch_probed == 0 and queries_remaining > 0:
+            if batch_probed == 0 and queries_remaining > 0 and (symbols_remaining is None or symbols_remaining >= 2):
                 max_w = max(1, min(14, max_ep_len - 1))
-                for _ in range(16):
-                    if batch_probed >= 4 or queries_remaining <= 0:
+                for fw_i in range(16):
+                    if batch_probed >= 4 or queries_remaining <= 0 or (symbols_remaining is not None and symbols_remaining < 2):
                         break
-                    rng = lcg_next(rng)
-                    wlen = 1 + ((rng >> 16) % max_w)
-                    rw = tuple(alpha[(lcg_next(rng + i) >> 16) % len(alpha)] for i in range(wlen))
-                    rng = lcg_next(rng)
+                    wlen = 1 + _det_hash_idx(f"fw|{tick_counter}|{fw_i}|len", learner_seed_const, max_w)
+                    rw = tuple(alpha[_det_hash_idx(f"fw|{tick_counter}|{fw_i}|s{j}", learner_seed_const, len(alpha))] for j in range(wlen))
                     before_c = len(episodes)
-                    if query_seq_probe(rw, use_stress=(eff_sched == "Stress")) is None:
-                        break
+                    if query_seq_probe(rw, use_stress=(eff_sched == "Stress" and active_stress_probe), q_h=0) is None:
+                        continue
                     if len(episodes) > before_c:
                         batch_probed += 1
 

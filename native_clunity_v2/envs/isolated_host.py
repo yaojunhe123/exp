@@ -77,6 +77,7 @@ def run_isolated_phase1_1_learner(
     learner_seed: int,
     eval_seed: int,
     init_buckets: int = 1,
+    active_stress_probe: bool = False,
     timeout_sec: int = 60,
     include_replay_bundle: bool = False,
 ) -> IsolationRunResultV2:
@@ -90,6 +91,7 @@ def run_isolated_phase1_1_learner(
     practice_transcript: List[Dict[str, Any]] = []
 
     init_msg = {
+        "active_stress_probe": 1 if active_stress_probe else 0,
         "allow_quotient_merge": 1 if allow_quotient_merge else 0,
         "allow_structural_growth": 1 if allow_structural_growth else 0,
         "cmd": "init",
@@ -141,7 +143,19 @@ def run_isolated_phase1_1_learner(
                 if cmd == "query":
                     steps = msg["steps"]
                     if queries_used >= task.max_queries:
-                        resp = {"ok": False, "error": "BUDGET_EXHAUSTED", "queries_remaining": 0}
+                        resp = {
+                            "ok": False,
+                            "error": "BUDGET_EXHAUSTED",
+                            "queries_remaining": 0,
+                            "symbols_remaining": (task.max_symbols - symbols_queried) if task.max_symbols is not None else None,
+                        }
+                    elif task.max_symbols is not None and (symbols_queried + len(steps) > task.max_symbols):
+                        resp = {
+                            "ok": False,
+                            "error": "SYMBOL_BUDGET_EXHAUSTED",
+                            "queries_remaining": task.max_queries - queries_used,
+                            "symbols_remaining": task.max_symbols - symbols_queried,
+                        }
                     else:
                         try:
                             outs, env_obs = task.run_episode_with_env(steps)
@@ -165,9 +179,15 @@ def run_isolated_phase1_1_learner(
                                 "ok": True,
                                 "outputs": list(outs),
                                 "queries_remaining": task.max_queries - queries_used,
+                                "symbols_remaining": (task.max_symbols - symbols_queried) if task.max_symbols is not None else None,
                             }
                         except Exception as exc:
-                            resp = {"ok": False, "error": str(exc), "queries_remaining": task.max_queries - queries_used}
+                            resp = {
+                                "ok": False,
+                                "error": str(exc),
+                                "queries_remaining": task.max_queries - queries_used,
+                                "symbols_remaining": (task.max_symbols - symbols_queried) if task.max_symbols is not None else None,
+                            }
                     proc.stdin.write(json.dumps(resp, ensure_ascii=False) + "\n")
                     proc.stdin.flush()
                 elif cmd == "submit":

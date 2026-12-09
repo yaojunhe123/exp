@@ -24,6 +24,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_benchmark_suite1_zero_cheat.py` (5 tests)
   - `test_native_phase1.py` (5 tests)
   - `test_native_phase1_1.py` (4 tests: AST zero-leak & minimal sandbox isolation, 8-stage mechanism invariants, `τ_fwd > 0` & scheduler divergence, `GrowthOnly` vs `Quotient` telemetry contract)
+  - `test_native_phase1_2.py` (4 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -33,6 +34,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase1_1_deterministic_metrics.json` (`SHA256=D464BA1362FE...`, 20 unseen seeds `1000..1019` × 8 stages × 11 arms = 1,760 isolated runs, `FLOATS=0`)
   - `native_phase1_1_runtime_profile.json` (`SHA256=A64F2E3F0745...`)
   - `native_phase1_1_replay_sample.json` (`SHA256=B9BAC314B8B9...`, seed `1000` practice transcripts + final compiled programs)
+  - `native_phase1_2_deterministic_metrics.json` (`SHA256=5B6DD89FF120...`, 20 unseen seeds `2000..2019` × (7 Stage 6 online drift arms + 7 Stage 5B decoupled stress arms) = 280 isolated runs, `FLOATS=0`)
+  - `native_phase1_2_runtime_profile.json` (`SHA256=6A4294B8EACA...`)
+  - `native_phase1_2_replay_sample.json` (`SHA256=AFDAEE0C4BD9...`, seeds `2000..2001` live commit logs + counterfactual pair witnesses)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
 - `native_clunity/`
@@ -40,7 +44,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `envs/` — Process-isolated JSON-Lines host (`isolated_host.py`) & randomized generators (`stage_generators.py`) for Stages 1–5 (`stage1_logic_basic`, `stage2a_xor2`, `stage2b_xor3`, `stage3_int_func`, `stage4_history_parity`, `stage5_hidden_mod`), parent-enforced bounds/quotas, zero provenance, and DP-balanced full-prefix post-freeze evaluation.
   - `learner/` — Native Phase 1 learner (`frozen_spec.py`, version-bound `evidence_ledger.py`, pure-integer R1 `r1_local_fit.py`, input-split + causal back-prop chain split + 3-valued tentative `/~` `r2_causal_revision.py`, namespace-stubbed subprocess `worker.py` with 5 schedulers: `Uniform`, `Residual`, `Uncertainty`, `Conflict`, `Stress`) with zero `L*`, `RPNI`, gradient descent, or task-name branching.
 - `native_clunity_v2/`
-  - Phase 1.1 over `clunity_ref_v2`: minimal-sandbox host (`envs/isolated_host.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` exposure), 8-stage generators (`envs/stage_generators_v2.py` including partial-table `stage2c`, 2D piecewise extrapolation `stage3`, bipolar confluence `stage5b`, and v2 principal-switching `stage6`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,worker}.py`).
+  - Phase 1.1 & 1.2 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/isolated_host.py` and `envs/online_drift_stage6.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), online causal drift + paired counterfactual referee (`envs/online_drift_stage6.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,worker}.py`).
 
 ## Reproduce
 
@@ -54,11 +58,12 @@ python -B experiments/run_ref_v2_acceptance.py
 python -B experiments/run_benchmark_suite1.py
 python -B experiments/run_native_phase1.py --seeds 20 --workers 16
 python -B experiments/run_native_phase1_1.py --seed-offset 1000 --seeds 20 --workers 16
+python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --workers 16
 ```
 
 ### Verified Artifacts
 
-- `tests`: `45 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 mechanism tests)
+- `tests`: `49 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `4` Native Phase 1.2 tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -67,14 +72,27 @@ python -B experiments/run_native_phase1_1.py --seed-offset 1000 --seeds 20 --wor
 - `results/native_phase1_1_deterministic_metrics.json` SHA-256 (unseen seeds `1000..1019` × 8 stages × 11 arms = 1,760 runs): `D464BA1362FE7EF0FE40989413056E4CA17313BD49F4C73FDBDB5304FF88C823` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `C482615701C88C6A8698111B763A82A126553405B1E8EB90A330BA58D4CB5FD1`)
 - `results/native_phase1_1_runtime_profile.json` SHA-256: `A64F2E3F0745798F3AA1557E9A58B6F4E2B5AC24AF5F463C839F30BD1057B91B` (`FLOATS=0`)
 - `results/native_phase1_1_replay_sample.json` SHA-256: `B9BAC314B8B9EF0783C3C2018E889774BA400C9A0249588BC4C0CFF8A2B87C27` (`FLOATS=0`)
+- `results/native_phase1_2_deterministic_metrics.json` SHA-256 (unseen seeds `2000..2019`, 140 Stage 6 online drift runs + 140 Stage 5B decoupled stress runs): `5B6DD89FF120279A1B6AFF083A5D164782A8D5B113401532C381CB5AE4F9BAFC` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `4621F659A0248ED317530752C6B62B209AFD3C2EC42B149780A1271D1A53135E`)
+- `results/native_phase1_2_runtime_profile.json` SHA-256: `6A4294B8EACA3FA9184ECB46300F0414E868070DB91C108121E5BDACEE6A58D5` (`FLOATS=0`)
+- `results/native_phase1_2_replay_sample.json` SHA-256: `AFDAEE0C4BD9757236641ABE339E0D7F76C3CBC394BF40A93458B0C2B0E76BF2` (`FLOATS=0`)
+
+### Native Phase 1.2 Honest 20-Unseen-Seed Summary (`seed-offset 2000..2019`, 280 runs, `ABNORMAL_FAILURES=0`)
+
+- **Stage 6 Online Causal Principal Drift (`B → C`, passive-collinear decoy `D`, immutable `H_OLD` pipe, real `check_and_commit`)**:
+  - Before hidden drift `t_drift`, all 7 arms isolate `B` (`pre_principal_exact = 20/20`) and reject `D` (`pre_D_cf = 1000‰`).
+  - After drift, **`FixedPrincipal_Refit_K1` and `FixedPrincipal_Refit_K16` score `0/20`**: `post_principal_exact = 0/20`, counterfactual pairs varying only `C` are **`0/200` (`0‰` pair acc, `171‰` step acc)**, `post_D_cf = 0‰`, `post_all_indep = 162‰`, `first_post_commit_main_effective_ok = 0/20`, `post_steady_loss = 306`, while `H_OLD` stays unbroken (`old_task_violations = 0`).
+  - All 5 switchable arms (**`Switch_Uniform_K1`, `Switch_Residual_K16`, `Switch_Uncertainty_K16`, `Switch_Conflict_K16`, `Switch_Stress_K16`**) score **`20/20`**: `post_principal_exact = 20/20`, `post_C_cf = 1000‰` (`200/200` pairs, `1000‰` steps), `post_D_cf = 1000‰`, `post_all_indep = 1000‰`, median drift-to-commit **`1` tick**, `drift_repair_loss = 20` (`1` unavoidable mismatch tick per seed at `t_drift`), **`post_steady_loss = 0`**, **`old_task_violations = 0`**, **`first_post_commit_old_ok = 20/20`**, **`first_post_commit_main_effective_ok = 20/20`**, **`in_flight_old_pkt_preserved = 20/20`**, and **`in_flight_old_principal_drained = 5/5`** across all `delay=1` seeds. Total probes across 20 seeds: `Switch_Residual`/`Uncertainty` `153`, `Switch_Uniform` `166`, `Switch_Conflict` `174`, `Switch_Stress` `176` (all `host_nonzero_stress_permille = 987‰`).
+- **Stage 5B Decoupled Stress Ranking vs Active `StressProbe` (matched `max_symbols = 140`, identical inputs per prefix)**:
+  - `A0_K1` scores `0/20` (`447‰` final / `521‰` prefix, `sym_med=139`, `q_med=23`).
+  - All 5 pure-ranking schedulers (`UniformRank`, `ResidualRank`, `UncertaintyRank`, `ConflictRank`, `StressRank`) AND `B_StressProbe_K16` tie at **`20/20` (`1000‰` final & prefix)** at `sym_med=139 (max<=140)`. Pure ranking alone did not surpass `UniformRank` in solve rate at `140` symbols, while structural revision churn decreased progressively: `UniformRank`/`UncertaintyRank` (`64` splits / `16` merges) → `ResidualRank`/`ConflictRank` (`53` / `7`) → `StressRank` (`49` / `6`) → active `StressProbe` (`31` / `0`, `2,627` stress practice steps, `q_med=30` vs `26`).
 
 ### Native Phase 1.1 Honest 20-Unseen-Seed Summary (`seed-offset 1000..1019`, 1,760 runs, `ABNORMAL_FAILURES=0`)
 
 - **Isolation & Scheduler Activity**: Child worker executes in a clean temp minimal sandbox with zero `REPO_ROOT` visibility; `scheduler_probe_divergence` is `20/20` seeds across all four active-probing/stress stages (`stage2c`, `stage3`, `stage5b`, `stage6`).
 - **Stages 1, 2B, 4**: `A0_K1` (`11/20` Stage 1, `0/20` `XOR₃`, `0/20` Stage 4) fails nonlinear/memory tasks; all `K=8`/`K=16` arms solve `20/20` (`1000‰`), with `B_*` compacting to `1`/`3`/`2` buckets (`2459–2460 B`, `3079–3080 B`, `1880–1881 B`) vs `A1_Fixed_K16` (`4225 B`, `5859 B`, `3850 B`).
-- **Partial-Table & 2D Extrapolation (`stage2c`, `stage3`)**: On 5-port `stage2c` (`12/32` budget), `A0_K1` reaches `14/20` (`unseen=860‰`), `A1_Fixed` & `Uniform` `B_*` reach `15/20` (`unseen=900‰`), `B_Uncertainty_K16` reaches `17/20` (`unseen=960‰`), `B_Stress_K16` `16/20` (`920‰`), and `B_Residual`/`B_Conflict` `14/20` (`890‰`). On 2D `stage3` (`[-2,2]^2` → `[-5,5]^2`), `A0_K1` hits `10/20` (`extrap=725‰`), `B_Uncertainty_K16` `18/20` (`965‰`), and the other 9 `K=8`/`K=16` arms `19/20` (`982‰` extrap, `1000‰` seen & interp_unseen).
-- **Matched-Capacity Stage 5 (`m ∈ {3, 4, 5}`)**: With identical `max_buckets`, `A1_Fixed`, `B_GrowthOnly`, and `B_Quotient` tie on solve count (`8/20` at `K=8`; `9/20` at `K=16`), while `B_Quotient` reduces `queries_median` (`75` vs `79`) and storage (`2156–2157 B` vs `2708–3850 B`) with `0` resplits after merge; `B_Residual` and `B_Conflict` drop to `7/20` (`350‰`, `6` merges). By true modulus: `m=3` `7/8` (`6/8` for Residual/Conflict), `m=4` `1/6` (`0/6` for Residual/Conflict), `m=5` `0/6` (`K=8`) / `1/6` (`K=16`).
-- **Genuine `τ_fwd > 0` Tasks (`stage5b`, `stage6`)**: On `stage5b` (`host_nonzero_stress_permille = 659‰`), `A0_K1` scores `0/20`; `B_Stress_K16` achieves **`20/20` (`q_med=39`, `3465` stress practice steps)** vs **`19/20` (`q_med=41`, `1809–1846` stress steps)** for all other `K=8`/`K=16` arms (`B_Quotient` compacts to `2` buckets / `2141–2142 B` vs `3` buckets / `2284–2285 B` for `B_GrowthOnly`). On `stage6` (`host_nonzero_stress_permille = 500‰`), all 11 arms (including `A0_K1`) solve `20/20` (`q_med=12`) via v2 principal switching without needing extra state buckets.
+- **Partial-Table & 2D Extrapolation (`stage2c`, `stage3`)**: On 5-port `stage2c` (`12/32` budget), `A0_K1` reaches `14/20` (`unseen=860‰`), `A1_Fixed` & `Uniform` `B_*` reach `15/20` (`unseen=900‰`), `B_Uncertainty_K16` reaches `17/20` (`unseen=960‰`, `384/400`), `B_Stress_K16` `16/20` (`920‰`, `368/400`), and `B_Residual`/`B_Conflict` `14/20` (`890‰`). On 2D `stage3` (`[-2,2]^2` → `[-5,5]^2`), `A0_K1` hits `10/20` (`extrap=725‰`), `B_Uncertainty_K16` `18/20` (`965‰`), and the other 9 `K=8`/`K=16` arms `19/20` (`982‰` extrap / `1887/1920`, `1000‰` seen & interp_unseen).
+- **Matched-Capacity Stage 5 (`m ∈ {3, 4, 5}`)**: With identical `max_buckets`, `A1_Fixed`, `B_GrowthOnly`, and `B_Quotient` tie on solve count (`8/20` at `K=8`; `9/20` at `K=16`) and identical median total queried symbols (`595`). The storage reduction (`2156–2157 B` vs `2708–3850 B`) comes primarily from **on-demand bucket growth (`B_GrowthOnly` already achieves `2156–2157 B`)**, while `B_Quotient` performs `1` merge per tier and lowers median queries from `79` to `75` (`0` resplits). `B_Residual`/`B_Conflict` drop to `7/20` (`350‰`, `6` merges). By true modulus: `m=3` `7/8` (`6/8` for Residual/Conflict), `m=4` `1/6` (`0/6` for Residual/Conflict), `m=5` `0/6` (`K=8`) / `1/6` (`K=16`).
+- **Genuine `τ_fwd > 0` Tasks (`stage5b`, `stage6`) & Phase 1.1 Caveats**: On `stage5b`, `B_Stress_K16` achieves `20/20` (rescuing seed `1016`; `q_med=39` vs `41`) while using longer sequences (`sym_med=150` vs `112–114`) and larger probe amplitudes—prompting the decoupled Phase 1.2 symbol-matched design above. On Phase 1.1 `stage6`, although output accuracy was `220/220`, true principal selection under 2-tick decoy collinearity was only `44/220` (`4/20` per arm) and per-tick eval stress used an `s0 or s1` denominator bug (both fixed in Phase 1.2).
 
 ### Native Phase 1 Honest 20-Seed Summary
 
