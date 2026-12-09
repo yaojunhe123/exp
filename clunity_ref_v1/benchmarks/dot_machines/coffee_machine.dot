@@ -1,0 +1,29 @@
+digraph coffee_machine {
+__start0 [label="" shape="none"];
+s0 [shape="circle" label="s0"];
+s1 [shape="circle" label="s1"];
+s2 [shape="circle" label="s2"];
+s3 [shape="circle" label="s3"];
+s4 [shape="circle" label="s4"];
+s0 -> s1 [label="WATER / OK"];
+s0 -> s2 [label="POD / OK"];
+s0 -> s4 [label="BUTTON / ERR"];
+s0 -> s0 [label="CLEAN / OK"];
+s1 -> s4 [label="WATER / ERR"];
+s1 -> s3 [label="POD / OK"];
+s1 -> s4 [label="BUTTON / ERR"];
+s1 -> s0 [label="CLEAN / OK"];
+s2 -> s3 [label="WATER / OK"];
+s2 -> s4 [label="POD / ERR"];
+s2 -> s4 [label="BUTTON / ERR"];
+s2 -> s0 [label="CLEAN / OK"];
+s3 -> s4 [label="WATER / ERR"];
+s3 -> s4 [label="POD / ERR"];
+s3 -> s0 [label="BUTTON / COFFEE"];
+s3 -> s0 [label="CLEAN / OK"];
+s4 -> s4 [label="WATER / ERR"];
+s4 -> s4 [label="POD / ERR"];
+s4 -> s4 [label="BUTTON / ERR"];
+s4 -> s0 [label="CLEAN / OK"];
+__start0 -> s0;
+}

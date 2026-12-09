@@ -1,0 +1,28 @@
+digraph door_controller {
+__start0 [label="" shape="none"];
+s0 [shape="circle" label="s0"];
+s1 [shape="circle" label="s1"];
+s2 [shape="circle" label="s2"];
+s3 [shape="circle" label="s3"];
+s0 -> s1 [label="CARD_OK / UNLOCKED"];
+s0 -> s3 [label="CARD_BAD / ALARM"];
+s0 -> s3 [label="OPEN / ALARM"];
+s0 -> s0 [label="CLOSE / LOCKED"];
+s0 -> s0 [label="LOCK / LOCKED"];
+s1 -> s1 [label="CARD_OK / UNLOCKED"];
+s1 -> s3 [label="CARD_BAD / ALARM"];
+s1 -> s2 [label="OPEN / OPENED"];
+s1 -> s1 [label="CLOSE / UNLOCKED"];
+s1 -> s0 [label="LOCK / LOCKED"];
+s2 -> s2 [label="CARD_OK / OPENED"];
+s2 -> s3 [label="CARD_BAD / ALARM"];
+s2 -> s2 [label="OPEN / OPENED"];
+s2 -> s1 [label="CLOSE / UNLOCKED"];
+s2 -> s3 [label="LOCK / ALARM"];
+s3 -> s1 [label="CARD_OK / UNLOCKED"];
+s3 -> s3 [label="CARD_BAD / ALARM"];
+s3 -> s3 [label="OPEN / ALARM"];
+s3 -> s3 [label="CLOSE / ALARM"];
+s3 -> s0 [label="LOCK / LOCKED"];
+__start0 -> s0;
+}
