@@ -23,6 +23,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `run_native_phase1_2.py`
   - `run_native_phase1_3.py`
   - `run_native_phase2.py`
+  - `run_native_phase3_backprop.py`
 - `tests/`
   - `test_clunity_ref_v1_acceptance.py` (23 tests)
   - `test_clunity_ref_v2_acceptance.py` (8 tests: Appendix fixture, shared principal, SwitchPrincipal vs RebindDelivery, channel-id drain, mutual cycles, 3-part resume, v1->v2 migration, v2 red-team)
@@ -32,6 +33,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_native_phase1_2.py` (5 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap, insufficient-evidence `Unknown` + host causal-witness rejection red-team)
   - `test_native_phase1_3.py` (4 tests: AST zero-leak, Stage 6 omitted-receipt & same-principal-patch Gate 2 red-team, Stage 7 equal-net/varying-stress impossibility vs capability, Stage 7 `Unknown` & omitted-receipt red-team)
   - `test_native_phase2.py` (7 tests: AST zero-leak / zero-L*-RPNI / stage-name absence, deep hidden states `m ∈ {4, 5, 8}` + `Cap4` depth-4 ablation, `4×5` mixed-receipt in-node `K=24` vs capacity-triggered physical mitosis `K=8` + in-flight `OUT_PIPE` continuity, hidden-coupling negative control under full & tight budgets, 6-vector Phase 2 commit-gate red-team, P0 duplicate-prefix aliasing + hidden-coupling `K=8` + scope/structure red-team, and P1 packet-preservation vs first-tick old-pipe accuracy ledger regression)
+  - `test_native_phase3_backprop.py` (6 tests: AST zero-leak & stage-name absence, 540 randomized interior central finite differences matching `backward_graph_tape`, multi-node fan-out / §1 deduplication / scalar-bipolar bridge / `delay=1` BPTT / multi-bucket gradient isolation, Module 3.1 6-port nonlinear regression, Module 3.2 2-layer native nonlinear ReLU network, and Module 3.3 shared-upstream Gate 1 rejection vs contract-aware stress commit)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -50,6 +52,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase2_deterministic_metrics.json` (`SHA256=87D9AB597458...`, 272 isolated runs across `m ∈ {4, 5, 8}` deep states, `4×5` mixed-receipt product & mitosis, and `4×5` hidden-coupling control, `FLOATS=0`)
   - `native_phase2_runtime_profile.json` (`SHA256=9C96047247F6...`)
   - `native_phase2_replay_sample.json` (`SHA256=7C8E29B77255...`, Module A `m=8` `4002`, Module B `K=24` & `K=8` `5000`, Module C coupled `6000` replay bundles)
+  - `native_phase3_backprop_deterministic_metrics.json` (`SHA256=60773647E8E3...`, 160 isolated runs across Module 3.1 6-port features `7000..7019`, Module 3.2 2-layer ReLU `7100..7119`, and Module 3.3 dual-contract shared-upstream stress `7200..7219`, `FLOATS=0`)
+  - `native_phase3_backprop_runtime_profile.json` (`SHA256=687EBAF478E6...`)
+  - `native_phase3_backprop_replay_sample.json` (`SHA256=F8A0848BCE10...`, sample replay bundles from Modules 3.1, 3.2, and 3.3)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
 - `native_clunity/`
@@ -57,7 +62,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `envs/` — Process-isolated JSON-Lines host (`isolated_host.py`) & randomized generators (`stage_generators.py`) for Stages 1–5 (`stage1_logic_basic`, `stage2a_xor2`, `stage2b_xor3`, `stage3_int_func`, `stage4_history_parity`, `stage5_hidden_mod`), parent-enforced bounds/quotas, zero provenance, and DP-balanced full-prefix post-freeze evaluation.
   - `learner/` — Native Phase 1 learner (`frozen_spec.py`, version-bound `evidence_ledger.py`, pure-integer R1 `r1_local_fit.py`, input-split + causal back-prop chain split + 3-valued tentative `/~` `r2_causal_revision.py`, namespace-stubbed subprocess `worker.py` with 5 schedulers: `Uniform`, `Residual`, `Uncertainty`, `Conflict`, `Stress`) with zero `L*`, `RPNI`, gradient descent, or task-name branching.
 - `native_clunity_v2/`
-  - Phase 1.1–2 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/{isolated_host,online_drift_stage6,stress_capability_stage7,phase2_deep_states,phase2_product_mitosis}.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), deep hidden-state suite `m ∈ {4, 5, 8}` (`envs/phase2_deep_states.py`), online `4×5` mixed-receipt product factorization / capacity mitosis / hidden-coupling control (`envs/phase2_product_mitosis.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,r2_deep_suffix,r3_online_factor,worker}.py`).
+  - Phase 1.1–3 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/{isolated_host,online_drift_stage6,stress_capability_stage7,phase2_deep_states,phase2_product_mitosis,phase3_backprop_benchmark}.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), deep hidden-state suite `m ∈ {4, 5, 8}` (`envs/phase2_deep_states.py`), online `4×5` mixed-receipt product factorization / capacity mitosis / hidden-coupling control (`envs/phase2_product_mitosis.py`), fixed-graph pure-integer bipolar backprop validator (`envs/phase3_backprop_benchmark.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,r2_deep_suffix,r3_online_factor,bipolar_backprop,worker}.py`).
 
 ## Reproduce
 
@@ -74,11 +79,12 @@ python -B experiments/run_native_phase1_1.py --seed-offset 1000 --seeds 20 --wor
 python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --workers 16
 python -B experiments/run_native_phase1_3.py --seed-offset-s6 2000 --seed-offset-s7 3000 --seeds 20 --workers 16
 python -B experiments/run_native_phase2.py --workers 16
+python -B experiments/run_native_phase3_backprop.py --workers 16
 ```
 
 ### Verified Artifacts
 
-- `tests`: `61 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 tests)
+- `tests`: `67 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 + `7` Native Phase 2 + `6` Native Phase 3 bipolar-backprop tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -96,6 +102,26 @@ python -B experiments/run_native_phase2.py --workers 16
 - `results/native_phase2_deterministic_metrics.json` SHA-256 (unseen `4000..4023` deep states, `5000..5019` `4×5` product/mitosis, `6000..6019` hidden coupling = 272 runs): `87D9AB597458A356E956BB2F5039DE53C9E0F6124A0123B8ADBCB703B074A291` (`FLOATS=0`; subset `PYTHONHASHSEED=0` == `42` verified `456F390F4F40422275F0E1260BFB7287478AE718A101F609BEE71E8DDC78F2F4`)
 - `results/native_phase2_runtime_profile.json` SHA-256: `9C96047247F6C15BCD5004B240CD49286625D1D909B758CD80B946B250BA134F` (`FLOATS=0`)
 - `results/native_phase2_replay_sample.json` SHA-256: `7C8E29B77255577C112B715F3CCAC9E0EC2F53FB9829E509F01A2FD8C9C1E1B6` (`FLOATS=0`)
+- `results/native_phase3_backprop_deterministic_metrics.json` SHA-256 (unseen `7000..7019` 6-port nonlinear features, `7100..7119` 2-layer ReLU, `7200..7219` shared-upstream dual-contract stress = 160 runs): `60773647E8E328A364547E53F4B232534AA8C681A63728D03FF172BF61187346` (`FLOATS=0`; subset `PYTHONHASHSEED=0` == `42` verified `18D6D56E7D4E77A2229B5B4532AEA114D0792469D746DC23DFDFB23AB2F5BF27`)
+- `results/native_phase3_backprop_runtime_profile.json` SHA-256: `687EBAF478E6A92DC0A683CC91AF94D9DED3F38B55054F440C81065DC1F84A0C` (`FLOATS=0`)
+- `results/native_phase3_backprop_replay_sample.json` SHA-256: `F8A0848BCE10150CC38235C3312082824623F9985B3B6D79263D58126E686FDC` (`FLOATS=0`)
+
+### Native Phase 3 Pure-Integer Bipolar Backpropagation Summary (160 runs, `ABNORMAL_FAILURES=0`)
+
+- **Core Gradient Engine (`bipolar_backprop.py` via fixed-point `SCALE=1024` + `math.isqrt`)**:
+  - Exact integer bipolar adjoint `(a, b) ⊗ (p, n)` verified against **540/540** randomized interior central finite differences across `net`, `stress`, `relu_pos`, `abs_net`, `pos`, `neg`, and `linear_net`, plus multi-node fan-out summation, §1 principal-input deduplication, scalar-to-bipolar bridge adjoints, `delay=1` BPTT, and multi-bucket isolation. Zero `float` ops in sandboxed learning and host validation; all accepted parameter patches pass `clunity_ref_v2.commit_engine.check_and_commit` (preserving immutable old contracts and `delay=1` packets while leaving discrete structure/quotient/focus revisions to R2/R3).
+- **Module 3.1 — 6-Port Nonlinear Feature Regression (`7000..7019`, 60 runs)**:
+  - `R1_Coord_Frozen`: `1/20` solved (`1` committed, `19` Gate 2 rejected), `unseen=65‰`, `l1_med=2316`, `cand_l1_med=1799`, `ops_med=896`, `old_viol=0`.
+  - `R1_Coord_Expanded` (20 sweeps optimizing `L2` with joint closed-form optimal integer bias updates): `9/20` solved (`9` committed, `11` rejected), `unseen=456‰`, `l1_med=1919`, `cand_l1_med=403`, `ops_med=787`, `old_viol=0`.
+  - `Backprop_ParamReviser`: **`19/20` solved** (`19` committed, `1` rejected), **`unseen=950‰`**, **`l1_med=0`**, **`cand_l1_med=0`**, `ops_med=7,650`, `q=18`, `old_viol=0`. Multi-coordinate coupled integer directions resolve correlated polynomial features where coordinate sweeps stall on diagonal plateaus.
+- **Module 3.2 — 2-Layer Native ReLU Nonlinearity (`7100..7119`, 60 runs)**:
+  - `SingleNode_R1_Coord`: `0/20` solved (`0` committed), `unseen=19‰`, `cand_l1_med=399`, `ops_med=32,525`, `old_viol=0`.
+  - `TwoLayer_FrozenHidden_R1`: `0/20` solved (`0` committed), `unseen=48‰`, `cand_l1_med=363`, `ops_med=428`, `old_viol=0`.
+  - `TwoLayer_BipolarBackprop`: **`7/20` bit-exact `1000‰` solved** (`9/20` Gate 2 exact-train commits, **`cand_l1_med=66`**, `unseen=452‰`, `pkt_pres=9`, `ops_med=620,500`, `q=25`, `old_viol=0`). Honest boundary: integer-rounding quantization and non-convex `relu_pos` piece boundaries still cause exact-train stalls on harder random seeds when hidden breakpoints must snap exactly without extra continuous float relaxation.
+- **Module 3.3 — Shared-Upstream Dual-Contract Stress (`7200..7219`, 40 runs)**:
+  - Both tasks read upstream node `U` (`OUT_OLD` depends on `U.net` via `delay=1` pipe; `OUT_NEW` depends on `U.stress` after crossing shared weights).
+  - `Unconstrained_NewOnly_Backprop`: `0/20` solved (**`20/20` rejected by Gate 1** because optimizing `NEW` alone perturbs `U.net`), `old_viol=0` (protected by `check_and_commit`).
+  - `ContractAware_BipolarBackprop`: **`20/20` solved** (`20/20` committed, **`unseen=1000‰`**, **`l1_med=0`**, `ops_med=14,300`, `q=10`, **`pkt_pres=20`**, `old_viol=0`), satisfying `U.stress` while holding `U.net` invariant.
 
 ### Native Phase 2 Honest Unseen-Seed Summary (272 runs, `ABNORMAL_FAILURES=0`)
 

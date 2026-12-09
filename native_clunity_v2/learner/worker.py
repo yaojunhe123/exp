@@ -32,6 +32,14 @@ from clunity_ref_v2.types_and_algebra import (
     TransitionEntry,
     make_initial_snapshot_v2,
 )
+from native_clunity_v2.learner.bipolar_backprop import (
+    SupervisionTarget,
+    _eval_discrete_gp,
+    deserialize_external_frame,
+    fit_single_node_coord_expanded,
+    replay_graph_with_tape,
+    revise_parameters_backprop,
+)
 from native_clunity_v2.learner.evidence_ledger import (
     ObservedEpisodeV2,
     VersionedEvidenceSnapshotV2,
@@ -1324,6 +1332,194 @@ def _run_online_product_mitosis_worker(init: Mapping[str, Any]) -> int:
     return 0
 
 
+def _run_param_backprop_patch_worker(init: Mapping[str, Any]) -> int:
+    """Generic fixed-graph parameter revision worker (R1 coordinate comparators or bipolar backprop)."""
+    gp0 = GraphProgramV2.from_json(init["program_json"])
+    trainable_nodes = tuple(str(x) for x in init["trainable_nodes"])
+    strategy = str(init["strategy"])
+    use_old_sup = int(init.get("use_old_supervision", 1)) != 0
+    max_param = int(init.get("max_param", 8))
+    n_epochs = int(init.get("n_epochs", 120))
+    n_restarts = int(init.get("n_restarts", 4))
+    learner_seed = int(init.get("learner_seed", 1))
+    allow_readout_fit = int(init.get("allow_readout_op_fit", 0)) != 0
+
+    def _parse_targ(raw_t: Mapping[str, Any]) -> SupervisionTarget:
+        tv = raw_t["target_value"]
+        if isinstance(tv, dict) and "__bipolar__" in tv:
+            tv = Bipolar.from_json(tv["__bipolar__"])
+        elif isinstance(tv, list):
+            tv = Bipolar(int(tv[0]), int(tv[1]))
+        else:
+            tv = int(tv)
+        return SupervisionTarget(
+            tick_idx=int(raw_t["tick_idx"]),
+            receiver_id=str(raw_t["receiver_id"]),
+            field_name=str(raw_t["field_name"]),
+            target_value=tv,
+            loss_weight=int(raw_t.get("loss_weight", 1)),
+            loss_kind=str(raw_t.get("loss_kind", "sq")),
+        )
+
+    episodes = []
+    for raw_ep in init["episodes"]:
+        ep_snap = LiveSnapshotV2.from_json(raw_ep["snapshot_json"])
+        ep_frames = tuple(deserialize_external_frame(fr) for fr in raw_ep["frames"])
+        ep_new = tuple(_parse_targ(t) for t in raw_ep["new_targets"])
+        ep_old = tuple(_parse_targ(t) for t in raw_ep.get("old_targets", ()))
+        episodes.append((ep_snap, ep_frames, ep_new, ep_old))
+
+    if strategy in ("r1_coord_frozen", "r1_coord_expanded"):
+        # Fit the designated output/target node (last in trainable_nodes) against assembled forward inputs
+        target_nid = trainable_nodes[-1]
+        prog_t = gp0.node_program(target_nid)
+        port_names = tuple(p.port_id for p in prog_t.input_ports)
+        samples: List[Tuple[Mapping[str, Any], int]] = []
+        search_ops = 0
+        for ep_snap, ep_frames, ep_new, _ep_old in episodes:
+            tape = replay_graph_with_tape(gp0, ep_snap, ep_frames)
+            search_ops += tape.num_ticks * len(tape.schedule)
+            for nt in ep_new:
+                step_t = tape.node_steps[(nt.tick_idx, target_nid)]
+                s_in = {k: v for k, v in step_t.slot_raw_inputs}
+                samples.append((s_in, int(nt.target_value)))
+
+        if strategy == "r1_coord_frozen":
+            from native_clunity_v2.learner.frozen_spec import FROZEN_NATIVE_READOUT_OPS
+
+            ops_allowed = FROZEN_NATIVE_READOUT_OPS if allow_readout_fit else ("net",)
+            b_val, w_vec, op_sel, th_sel, _err_c, s_ops = fit_r1_bucket(
+                samples,
+                port_names,
+                allowed_ops=ops_allowed,
+            )
+            search_ops += s_ops
+        else:
+            b_val, w_vec, op_sel, th_sel, _err_c, s_ops = fit_single_node_coord_expanded(
+                samples,
+                port_names,
+                allowed_ops=("net",),
+                w_min=-max_param,
+                w_max=max_param,
+                b_min=-max_param,
+                b_max=max_param,
+                max_iters=20,
+            )
+            search_ops += s_ops
+
+        new_ver = gp0.graph_version + 1
+        new_progs: Dict[str, NodeProgram] = {}
+        new_ntp: List[Tuple[str, str]] = []
+        for nid in gp0.node_ids():
+            p_orig = gp0.node_program(nid)
+            if nid != target_nid:
+                new_progs[p_orig.program_id] = p_orig
+                new_ntp.append((nid, p_orig.program_id))
+            else:
+                out_rules = p_orig.output_fields
+                if allow_readout_fit and len(out_rules) >= 1:
+                    r0 = out_rules[0]
+                    out_rules = (
+                        ProjectionRule(
+                            r0.field_name,
+                            op_sel,
+                            param_a=(th_sel if op_sel == "net_ge" else 1),
+                            param_b=0,
+                            result_kind=r0.result_kind,
+                            bit_width=r0.bit_width,
+                            readout_cost=r0.readout_cost,
+                        ),
+                    ) + out_rules[1:]
+                new_progs[p_orig.program_id] = NodeProgram(
+                    program_id=p_orig.program_id,
+                    version=new_ver,
+                    num_buckets=p_orig.num_buckets,
+                    capacity_limit=p_orig.capacity_limit,
+                    init_bucket=p_orig.init_bucket,
+                    actions=p_orig.actions,
+                    input_ports=p_orig.input_ports,
+                    bias=(signed_to_bipolar(b_val),) + p_orig.bias[1:],
+                    weights=(tuple(signed_to_bipolar(wv) for wv in w_vec),) + p_orig.weights[1:],
+                    input_conds=p_orig.input_conds,
+                    transitions=p_orig.transitions,
+                    output_fields=out_rules,
+                    factored_transition=p_orig.factored_transition,
+                    fixed_point_certs=(),
+                )
+                new_ntp.append((nid, p_orig.program_id))
+        cand_gp = GraphProgramV2(
+            format_version=gp0.format_version,
+            graph_version=new_ver,
+            programs=tuple(new_progs.values()),
+            node_to_program=tuple(new_ntp),
+            candidate_relations=gp0.candidate_relations,
+            delivery_contracts=gp0.delivery_contracts,
+            receivers=gp0.receivers,
+        )
+        old_v, new_e, new_l1, _n1, eval_ops = _eval_discrete_gp(cand_gp, episodes, use_old_supervision=True)
+        search_ops += eval_ops
+        # Compute raw old_train_violations directly
+        from native_clunity_v2.learner.bipolar_backprop import backward_graph_tape
+
+        old_viol_raw = 0
+        for ep_snap, ep_frames, _nt, ep_old in episodes:
+            if ep_old:
+                sv = LiveSnapshotV2(
+                    cand_gp.graph_version,
+                    ep_snap.tick_idx,
+                    ep_snap.live_step_seq,
+                    ep_snap.node_buckets,
+                    ep_snap.principal_focus,
+                    ep_snap.channel_buffers,
+                    ep_snap.draining_packets,
+                )
+                old_viol_raw += backward_graph_tape(replay_graph_with_tape(cand_gp, sv, ep_frames), ep_old).exact_errors
+        tel = {
+            "epochs_run": 0,
+            "new_train_exact_errors": int(new_e),
+            "new_train_l1_loss": int(new_l1),
+            "old_train_violations": int(old_viol_raw),
+            "restarts_run": 1,
+            "training_ops": int(search_ops),
+        }
+    elif strategy == "bipolar_backprop":
+        res_bp = revise_parameters_backprop(
+            gp0,
+            episodes,
+            trainable_nodes=trainable_nodes,
+            use_old_supervision=use_old_sup,
+            max_param=max_param,
+            n_epochs=n_epochs,
+            n_restarts=n_restarts,
+            learner_seed=learner_seed,
+        )
+        cand_gp = res_bp.candidate_gp
+        tel = {
+            "epochs_run": int(res_bp.epochs_run),
+            "new_train_exact_errors": int(res_bp.new_train_exact_errors),
+            "new_train_l1_loss": int(res_bp.new_train_l1_loss),
+            "old_train_violations": int(res_bp.old_train_violations),
+            "restarts_run": int(res_bp.restarts_run),
+            "training_ops": int(res_bp.training_ops),
+        }
+    else:
+        raise ValueError(f"Unknown parameter revision strategy: {strategy!r}")
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "cmd": "submit_param_patch",
+                "candidate_program_json": cand_gp.to_json(),
+                "telemetry": tel,
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
 def main() -> int:
     _assert_zero_leak_imports()
     init_line = sys.stdin.readline()
@@ -1341,6 +1537,8 @@ def main() -> int:
         return _run_deep_suffix_seq_worker(init)
     if init.get("mode") == "online_product_mitosis":
         return _run_online_product_mitosis_worker(init)
+    if init.get("mode") == "param_backprop_patch":
+        return _run_param_backprop_patch_worker(init)
 
     pub = init["public_spec"]
     scheduler = str(init["scheduler"])
