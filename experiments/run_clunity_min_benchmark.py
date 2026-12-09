@@ -71,49 +71,72 @@ def _issue(oracle: OracleAuthority, live: LiveSystem, tag: str, rec: str = "OUT"
     return (uid,)
 
 
-def _float64_mlp_ref(train_x: List[List[float]], train_y: List[float], test_x: List[List[float]], h_dim: int, steps: int, seed: int) -> List[float]:
-    """External Float64 2-layer ReLU Adam reference baseline (strictly outside `clunity_min`)."""
-    r = random.Random(seed)
+def _float64_mlp_ref(
+    train_x: List[List[float]],
+    train_y: List[float],
+    test_x: List[List[float]],
+    h_dim: int,
+    steps: int,
+    seed: int,
+    n_restarts: int = 1,
+) -> List[float]:
+    """Matched external Float64 2-layer ReLU Adam reference baseline (strictly outside `clunity_min`)."""
     nin = len(train_x[0])
-    w1 = [[r.uniform(-0.3, 0.3) for _ in range(nin)] for _ in range(h_dim)]
-    b1 = [r.uniform(-2.0, 2.0) for _ in range(h_dim)]
-    w2 = [r.uniform(-0.5, 0.5) for _ in range(h_dim)]
-    b2 = sum(train_y) / max(1, len(train_y))
-    mw1, vw1 = [[0.0] * nin for _ in range(h_dim)], [[0.0] * nin for _ in range(h_dim)]
-    mb1, vb1 = [0.0] * h_dim, [0.0] * h_dim
-    mw2, vw2 = [0.0] * h_dim, [0.0] * h_dim
-    mb2, vb2 = 0.0, 0.0
-    lr = 0.08
-    for ep in range(1, steps + 1):
-        gw1, gb1, gw2, gb2 = [[0.0] * nin for _ in range(h_dim)], [0.0] * h_dim, [0.0] * h_dim, 0.0
-        for x, y in zip(train_x, train_y):
-            hs = [max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim)]
-            pred = b2 + sum(w2[i] * hs[i] for i in range(h_dim))
-            d = 2.0 * (pred - y) / len(train_x)
-            gb2 += d
+    n_tr = max(1, len(train_x))
+    means = [sum(x[j] for x in train_x) / n_tr for j in range(nin)]
+    stds = [math.sqrt(sum((x[j] - means[j]) ** 2 for x in train_x) / n_tr) or 1.0 for j in range(nin)]
+    tr_x = [[(x[j] - means[j]) / stds[j] for j in range(nin)] for x in train_x]
+    te_x = [[(x[j] - means[j]) / stds[j] for j in range(nin)] for x in test_x]
+    y_mean = sum(train_y) / n_tr
+    y_std = math.sqrt(sum((y - y_mean) ** 2 for y in train_y) / n_tr) or 1.0
+    tr_y = [(y - y_mean) / y_std for y in train_y]
+    best_preds: List[float] = [y_mean] * len(test_x)
+    best_tr_mse = float("inf")
+    lr = 0.05
+    for rst in range(max(1, n_restarts)):
+        r = random.Random(seed * 97 + rst)
+        w1 = [[r.uniform(-1.0, 1.0) for _ in range(nin)] for _ in range(h_dim)]
+        b1 = [r.uniform(-1.5, 1.5) for _ in range(h_dim)]
+        w2 = [r.uniform(-0.5, 0.5) for _ in range(h_dim)]
+        b2 = 0.0
+        mw1, vw1 = [[0.0] * nin for _ in range(h_dim)], [[0.0] * nin for _ in range(h_dim)]
+        mb1, vb1 = [0.0] * h_dim, [0.0] * h_dim
+        mw2, vw2 = [0.0] * h_dim, [0.0] * h_dim
+        mb2, vb2 = 0.0, 0.0
+        for ep in range(1, steps + 1):
+            gw1, gb1, gw2, gb2 = [[0.0] * nin for _ in range(h_dim)], [0.0] * h_dim, [0.0] * h_dim, 0.0
+            for x, y in zip(tr_x, tr_y):
+                hs = [max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim)]
+                pred = b2 + sum(w2[i] * hs[i] for i in range(h_dim))
+                d = 2.0 * (pred - y) / n_tr
+                gb2 += d
+                for i in range(h_dim):
+                    gw2[i] += d * hs[i]
+                    if hs[i] > 0.0:
+                        dh = d * w2[i]
+                        gb1[i] += dh
+                        for j in range(nin):
+                            gw1[i][j] += dh * x[j]
+            bc1, bc2 = 1.0 - 0.9 ** ep, 1.0 - 0.999 ** ep
             for i in range(h_dim):
-                gw2[i] += d * hs[i]
-                if hs[i] > 0.0:
-                    dh = d * w2[i]
-                    gb1[i] += dh
-                    for j in range(nin):
-                        gw1[i][j] += dh * x[j]
-        bc1, bc2 = 1.0 - 0.9 ** ep, 1.0 - 0.999 ** ep
-        for i in range(h_dim):
-            mb1[i] = 0.9 * mb1[i] + 0.1 * gb1[i]
-            vb1[i] = 0.999 * vb1[i] + 0.001 * gb1[i] ** 2
-            b1[i] -= lr * (mb1[i] / bc1) / (math.sqrt(vb1[i] / bc2) + 1e-8)
-            mw2[i] = 0.9 * mw2[i] + 0.1 * gw2[i]
-            vw2[i] = 0.999 * vw2[i] + 0.001 * gw2[i] ** 2
-            w2[i] -= lr * (mw2[i] / bc1) / (math.sqrt(vw2[i] / bc2) + 1e-8)
-            for j in range(nin):
-                mw1[i][j] = 0.9 * mw1[i][j] + 0.1 * gw1[i][j]
-                vw1[i][j] = 0.999 * vw1[i][j] + 0.001 * gw1[i][j] ** 2
-                w1[i][j] -= lr * (mw1[i][j] / bc1) / (math.sqrt(vw1[i][j] / bc2) + 1e-8)
-        mb2 = 0.9 * mb2 + 0.1 * gb2
-        vb2 = 0.999 * vb2 + 0.001 * gb2 ** 2
-        b2 -= lr * (mb2 / bc1) / (math.sqrt(vb2 / bc2) + 1e-8)
-    return [b2 + sum(w2[i] * max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim)) for x in test_x]
+                mb1[i] = 0.9 * mb1[i] + 0.1 * gb1[i]
+                vb1[i] = 0.999 * vb1[i] + 0.001 * gb1[i] ** 2
+                b1[i] -= lr * (mb1[i] / bc1) / (math.sqrt(vb1[i] / bc2) + 1e-8)
+                mw2[i] = 0.9 * mw2[i] + 0.1 * gw2[i]
+                vw2[i] = 0.999 * vw2[i] + 0.001 * gw2[i] ** 2
+                w2[i] -= lr * (mw2[i] / bc1) / (math.sqrt(vw2[i] / bc2) + 1e-8)
+                for j in range(nin):
+                    mw1[i][j] = 0.9 * mw1[i][j] + 0.1 * gw1[i][j]
+                    vw1[i][j] = 0.999 * vw1[i][j] + 0.001 * gw1[i][j] ** 2
+                    w1[i][j] -= lr * (mw1[i][j] / bc1) / (math.sqrt(vw1[i][j] / bc2) + 1e-8)
+            mb2 = 0.9 * mb2 + 0.1 * gb2
+            vb2 = 0.999 * vb2 + 0.001 * gb2 ** 2
+            b2 -= lr * (mb2 / bc1) / (math.sqrt(vb2 / bc2) + 1e-8)
+        tr_mse = sum(((b2 + sum(w2[i] * max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim))) - y) ** 2 for x, y in zip(tr_x, tr_y)) / n_tr
+        if tr_mse < best_tr_mse:
+            best_tr_mse = tr_mse
+            best_preds = [y_mean + y_std * (b2 + sum(w2[i] * max(0.0, b1[i] + sum(w1[i][j] * x[j] for j in range(nin))) for i in range(h_dim))) for x in te_x]
+    return best_preds
 
 
 def _audit_codebase() -> Dict[str, Any]:
@@ -226,7 +249,7 @@ def _make_smooth_net(n_in: int, h_cnt: int) -> Graph:
     return Graph(1, hs + (out_nd,), chs, (Receiver("OUT", {"y": (-16384, 16384)}),))
 
 
-def _r2_per_1000(preds: Sequence[int], trues: Sequence[int]) -> int:
+def _r2_per_1000(preds: Sequence[float], trues: Sequence[int]) -> int:
     n = len(trues)
     mean_y = sum(trues) / n
     sst = sum((y - mean_y) ** 2 for y in trues)
@@ -258,10 +281,11 @@ def _run_smooth_1d_seed(idx: int) -> Dict[str, Any]:
     preds = [int(step_graph(live.graph, live.snapshot, Frame(external_inputs={f"H{i}": {"x0": x} for i in range(10)})).deliveries[0].value) for x in te_x]
     trues = [f1(x) for x in te_x]
     sq = sum((p - y) ** 2 for p, y in zip(preds, trues))
-    rmse_norm = round_div(math.isqrt(sq // len(te_x)) * 1000, max(1, yrng))
-    mlp_p = _float64_mlp_ref([[float(x)] for x in tr_x], [float(f1(x)) for x in tr_x], [[float(x)] for x in te_x], 10, 320, seed)
-    mlp_rmse = int(round(math.sqrt(sum((p - float(y)) ** 2 for p, y in zip(mlp_p, trues)) / len(trues)) * 1000.0 / max(1, yrng)))
-    return {"seed": seed, "ok": int(out.status == "Committed" and rmse_norm <= 35), "cl_rmse": rmse_norm, "cl_r2": _r2_per_1000(preds, trues), "mlp_rmse": mlp_rmse, "ops": out.training_ops}
+    rmse_norm = round_div(math.isqrt(round_div(sq * 1_000_000, len(trues))), max(1, yrng))
+    mlp_p = _float64_mlp_ref([[float(x)] for x in tr_x], [float(f1(x)) for x in tr_x], [[float(x)] for x in te_x], 10, 280, seed, n_restarts=4)
+    mlp_sq = sum((p - float(y)) ** 2 for p, y in zip(mlp_p, trues))
+    mlp_rmse = int(round(math.sqrt(mlp_sq * 1_000_000.0 / len(trues)) / max(1, yrng)))
+    return {"seed": seed, "ok": int(out.status == "Committed" and rmse_norm <= 35), "cl_rmse": rmse_norm, "cl_r2": _r2_per_1000(preds, trues), "mlp_rmse": mlp_rmse, "mlp_r2": _r2_per_1000(mlp_p, trues), "ops": out.training_ops}
 
 
 def _run_smooth_2d_seed(idx: int) -> Dict[str, Any]:
@@ -287,10 +311,11 @@ def _run_smooth_2d_seed(idx: int) -> Dict[str, Any]:
     preds = [int(step_graph(live.graph, live.snapshot, Frame(external_inputs={f"H{i}": {"x0": x0, "x1": x1} for i in range(16)})).deliveries[0].value) for x0, x1 in te_2d]
     trues = [f2(x0, x1) for x0, x1 in te_2d]
     sq = sum((p - y) ** 2 for p, y in zip(preds, trues))
-    rmse_norm = round_div(math.isqrt(sq // len(te_2d)) * 1000, max(1, yrng))
-    mlp_p = _float64_mlp_ref([[float(a), float(b)] for a, b in tr_2d], [float(f2(a, b)) for a, b in tr_2d], [[float(a), float(b)] for a, b in te_2d], 16, 420, seed)
-    mlp_rmse = int(round(math.sqrt(sum((p - float(y)) ** 2 for p, y in zip(mlp_p, trues)) / len(trues)) * 1000.0 / max(1, yrng)))
-    return {"seed": seed, "ok": int(out.status == "Committed" and rmse_norm <= 35), "cl_rmse": rmse_norm, "cl_r2": _r2_per_1000(preds, trues), "mlp_rmse": mlp_rmse, "ops": out.training_ops}
+    rmse_norm = round_div(math.isqrt(round_div(sq * 1_000_000, len(trues))), max(1, yrng))
+    mlp_p = _float64_mlp_ref([[float(a), float(b)] for a, b in tr_2d], [float(f2(a, b)) for a, b in tr_2d], [[float(a), float(b)] for a, b in te_2d], 16, 400, seed, n_restarts=5)
+    mlp_sq = sum((p - float(y)) ** 2 for p, y in zip(mlp_p, trues))
+    mlp_rmse = int(round(math.sqrt(mlp_sq * 1_000_000.0 / len(trues)) / max(1, yrng)))
+    return {"seed": seed, "ok": int(out.status == "Committed" and rmse_norm <= 35), "cl_rmse": rmse_norm, "cl_r2": _r2_per_1000(preds, trues), "mlp_rmse": mlp_rmse, "mlp_r2": _r2_per_1000(mlp_p, trues), "ops": out.training_ops}
 
 
 def _run_structure_seed(idx: int) -> Dict[str, Any]:
@@ -434,6 +459,7 @@ def main() -> None:
             "clunity_median_rmse_per_1000": _median_int([r["cl_rmse"] for r in s1_res]),
             "clunity_median_r2_per_1000": _median_int([r["cl_r2"] for r in s1_res]),
             "float64_mlp_median_rmse_per_1000": _median_int([r["mlp_rmse"] for r in s1_res]),
+            "float64_mlp_median_r2_per_1000": _median_int([r["mlp_r2"] for r in s1_res]),
             "median_ops": _median_int([r["ops"] for r in s1_res]),
         },
         "smooth_2d": {
@@ -442,6 +468,7 @@ def main() -> None:
             "clunity_median_rmse_per_1000": _median_int([r["cl_rmse"] for r in s2_res]),
             "clunity_median_r2_per_1000": _median_int([r["cl_r2"] for r in s2_res]),
             "float64_mlp_median_rmse_per_1000": _median_int([r["mlp_rmse"] for r in s2_res]),
+            "float64_mlp_median_r2_per_1000": _median_int([r["mlp_r2"] for r in s2_res]),
             "median_ops": _median_int([r["ops"] for r in s2_res]),
         },
         "structure": {

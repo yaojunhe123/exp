@@ -13,15 +13,7 @@ class CommitOutcome:
     version_next: int
     snapshot_next: Optional[Snapshot] = None
 def _contract_digest(tc: TaskContract) -> str:
-    return canonical_sha256(
-        {
-            "id": tc.contract_id,
-            "imm": 1 if tc.immutable_old else 0,
-            "ncases": len(tc.cases),
-            "rec": tc.receiver_id,
-            "slot": tc.slot_name,
-        }
-    )
+    return canonical_sha256(tc.to_json())
 @dataclass
 class LiveSystem:
     graph: Graph
@@ -62,18 +54,11 @@ def _replay_case(
     for nid in nids:
         focus.setdefault(nid, None)
     init_bufs = case.channel_init or tuple(
-        InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version)
+        InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
         for ch in graph.channels
         if ch.delay == 1 and ch.init_value is not None
     )
-    snap = Snapshot(
-        version=graph.version,
-        tick_idx=0,
-        live_step_seq=0,
-        buckets=tuple((nid, bmap[nid]) for nid in nids),
-        focus=tuple((nid, focus[nid]) for nid in nids),
-        buffers=init_bufs,
-    )
+    snap = Snapshot(version=graph.version, tick_idx=0, live_step_seq=0, buckets=tuple((nid, bmap[nid]) for nid in nids), focus=tuple((nid, focus[nid]) for nid in nids), buffers=init_bufs)
     outs: List[Any] = []
     for t, fr in enumerate(case.frames):
         try:
@@ -83,11 +68,7 @@ def _replay_case(
         for rid, sname in sr.receiver_overloads:
             if rid == case.receiver_id and sname.startswith(case.slot_name):
                 return outs, f"RECEIVER_OVERLOAD:{case.case_id}:{rid}.{sname}"
-        deliv = None
-        for d in sr.deliveries:
-            if d.receiver_id == case.receiver_id and d.slot_name == case.slot_name:
-                deliv = d.value
-        outs.append(deliv)
+        outs.append(sr.slot_deliveries.get((case.receiver_id, case.slot_name), ABSENT))
         snap = sr.snapshot_next
     return outs, None
 def _enumerate_boundary_frames(graph: Graph, focus: Mapping[str, Optional[str]], max_frames: int = 128) -> List[Frame]:
@@ -129,24 +110,29 @@ def _enumerate_boundary_frames(graph: Graph, focus: Mapping[str, Optional[str]],
                 ev.append(Bipolar(0, p_hi))
             env_choices.append((ch.source_id, ch.source_field, ev))
     act_sets = [list(graph.node(nid).actions) for nid in sched]
-    in_iter = itertools.islice(itertools.product(*[x[2] for x in ext_choices]), max_frames) if ext_choices else [()]
-    env_iter = list(itertools.islice(itertools.product(*[x[2] for x in env_choices]), max_frames)) if env_choices else [()]
+    act_tuples = list(itertools.islice(itertools.product(*act_sets), max_frames))
+    in_list = list(itertools.islice(itertools.product(*[x[2] for x in ext_choices]), max_frames)) if ext_choices else [()]
+    env_list = list(itertools.islice(itertools.product(*[x[2] for x in env_choices]), max_frames)) if env_choices else [()]
     frames: List[Frame] = []
-    for ac in itertools.islice(itertools.product(*act_sets), max_frames):
-        ad = dict(zip(sched, ac))
-        for ic in in_iter:
-            ext_in: Dict[str, Dict[str, Any]] = {}
-            for (nid, pid, _), v in zip(ext_choices, ic):
-                if v is not ABSENT:
-                    ext_in.setdefault(nid, {})[pid] = v
-            for ec in env_iter:
-                env_r: Dict[str, Dict[str, Any]] = {}
-                for (eid, fn, _), v in zip(env_choices, ec):
-                    env_r.setdefault(eid, {})[fn] = v
-                frames.append(Frame(actions=ad, external_inputs=ext_in, env_readings=env_r))
+    def _mk(ac: Tuple[str, ...], ic: Tuple[Any, ...], ec: Tuple[Any, ...]) -> Frame:
+        ext_in: Dict[str, Dict[str, Any]] = {}
+        for (nid, pid, _), v in zip(ext_choices, ic):
+            if v is not ABSENT:
+                ext_in.setdefault(nid, {})[pid] = v
+        env_r: Dict[str, Dict[str, Any]] = {}
+        for (eid, fn, _), v in zip(env_choices, ec):
+            env_r.setdefault(eid, {})[fn] = v
+        return Frame(actions=dict(zip(sched, ac)), external_inputs=ext_in, env_readings=env_r)
+    for ac in act_tuples:
+        frames.append(_mk(ac, in_list[0], env_list[0]))
+        if len(frames) >= max_frames:
+            return frames
+    for ic in in_list:
+        for ec in env_list:
+            for ac in act_tuples:
+                frames.append(_mk(ac, ic, ec))
                 if len(frames) >= max_frames:
                     return frames
-        in_iter = itertools.islice(itertools.product(*[x[2] for x in ext_choices]), max_frames) if ext_choices else [()]
     return frames
 def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
     """Authoritative single-entry 4-gate check & atomic commit."""
@@ -161,26 +147,30 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
         rec = live.registered_receipts.get(uid)
         if rec is None or not live.oracle.verify(rec):
             return CommitOutcome("Rejected", f"INVALID_OR_UNREGISTERED_RECEIPT:{uid}", v0)
+        if rec.version != v0 or rec.tick_idx != live.snapshot.tick_idx or rec.live_step_seq != live.snapshot.live_step_seq:
+            return CommitOutcome("Stale", f"STALE_RECEIPT:{uid}", v0)
     cand_g = proposal.candidate_graph
     cand_focus = dict(proposal.proposed_focus)
     live_focus = live.snapshot.focus_map()
     # Gate 1: Immutable Old Contracts + In-Flight Drain
     old_map: Dict[str, TaskContract] = {tc.contract_id: tc for tc in live.old_contracts}
     for tc in proposal.old_contracts:
-        if tc.immutable_old and tc.contract_id in live.immutable_digests:
+        if tc.contract_id in live.immutable_digests:
             if _contract_digest(tc) != live.immutable_digests[tc.contract_id]:
                 return CommitOutcome("Rejected", f"GATE1_IMMUTABLE_CONTRACT_TAMPERED:{tc.contract_id}", v0)
         old_map[tc.contract_id] = tc
     for tc_id, imm_dig in live.immutable_digests.items():
         if tc_id not in old_map or _contract_digest(old_map[tc_id]) != imm_dig:
             return CommitOutcome("Rejected", f"GATE1_IMMUTABLE_CONTRACT_MISSING:{tc_id}", v0)
+    def _exact_mismatch(got: Any, exp: Any) -> bool:
+        return (got is not ABSENT) if exp is None else (got is ABSENT or got != exp)
     for tc in old_map.values():
         for case in tc.cases:
             outs, err = _replay_case(cand_g, case, cand_focus)
             if err is not None:
                 return CommitOutcome("Rejected", f"GATE1_{err}", v0)
             for t, (got, exp) in enumerate(zip(outs, case.expected_seq)):
-                if got != exp:
+                if _exact_mismatch(got, exp):
                     return CommitOutcome("Rejected", f"GATE1_OLD_TASK_MISMATCH:{tc.contract_id}:{case.case_id}:t={t}:got={got!r}:exp={exp!r}", v0)
     # Gate 2: New Contracts (exact equality OR declared precision contract)
     for tc in proposal.new_contracts:
@@ -190,7 +180,7 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
                 if err is not None:
                     return CommitOutcome("Rejected", f"GATE2_{err}", v0)
                 for t, (got, exp) in enumerate(zip(outs, case.expected_seq)):
-                    if got != exp:
+                    if _exact_mismatch(got, exp):
                         return CommitOutcome("Rejected", f"GATE2_NEW_TASK_MISMATCH:{tc.contract_id}:{case.case_id}:t={t}:got={got!r}:exp={exp!r}", v0)
         else:
             base_sq, cand_sq, max_e, n_pts = 0, 0, 0, 0
@@ -199,10 +189,16 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
                 c_outs, c_err = _replay_case(cand_g, case, cand_focus)
                 if c_err is not None:
                     return CommitOutcome("Rejected", f"GATE2_PRECISION_{c_err}", v0)
-                for yb, yc, yt in zip(b_outs, c_outs, case.expected_seq):
+                for t, (yb, yc, yt) in enumerate(zip(b_outs, c_outs, case.expected_seq)):
+                    if yt is None:
+                        if yc is not ABSENT:
+                            return CommitOutcome("Rejected", f"GATE2_PRECISION_UNEXPECTED_DELIVERY:{tc.contract_id}:{case.case_id}:t={t}", v0)
+                        continue
+                    if yc is ABSENT:
+                        return CommitOutcome("Rejected", f"GATE2_PRECISION_MISSING_DELIVERY:{tc.contract_id}:{case.case_id}:t={t}", v0)
                     n_pts += 1
-                    eb = (int(yb) if yb is not None else 0) - int(yt)
-                    ec = abs((int(yc) if yc is not None else 0) - int(yt))
+                    eb = (abs(int(yt)) + 1) if yb is ABSENT else (int(yb) - int(yt))
+                    ec = abs(int(yc) - int(yt))
                     base_sq += eb * eb
                     cand_sq += ec * ec
                     if ec > max_e:
@@ -231,7 +227,7 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
         buckets=tuple((nid, cand_g.node(nid).init_bucket) for nid in sorted(cand_sched)),
         focus=tuple((nid, cand_focus.get(nid)) for nid in sorted(cand_sched)),
         buffers=tuple(
-            InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, cand_g.version)
+            InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, cand_g.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
             for ch in cand_channels
             if ch.delay == 1 and ch.init_value is not None
         ),
@@ -260,18 +256,35 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
                 return CommitOutcome("Rejected", f"GATE3_INVALID_BUCKET:{nid}:{b}", v0)
         compat_per_node.append((nid, new_bks))
     live_bufs = live.snapshot.buffer_map()
+    live_ch_map = {ch.channel_id: ch for ch in live.graph.channels}
     cand_ch_map = {ch.channel_id: ch for ch in cand_channels}
+    cand_rec_map = cand_g.receiver_map()
+    cand_sched_set = set(cand_sched)
     handoff_bufs: List[InFlightPacket] = []
     handoff_drain: List[InFlightPacket] = list(live.snapshot.draining)
     for cid, pkt in sorted(live_bufs.items()):
+        lch = live_ch_map.get(cid)
+        dslot = pkt.dest_slot or (lch.dest_slot if lch is not None else "")
+        dext = pkt.dest_is_external or (lch.dest_is_external if lch is not None else False) or (pkt.dest_id in cand_rec_map)
+        dimm = pkt.immutable_old or (lch.immutable_old if lch is not None else False)
+        pkt_full = InFlightPacket(pkt.channel_id, pkt.source_id, pkt.dest_id, pkt.arrival_tick, pkt.value, pkt.emitted_version, dslot, dext, dimm)
         cch = cand_ch_map.get(cid)
         if cch is not None and cch.delay == 1 and cch.source_id == pkt.source_id and cch.dest_id == pkt.dest_id:
-            handoff_bufs.append(pkt)
+            handoff_bufs.append(pkt_full)
         elif pkt.arrival_tick >= live.snapshot.tick_idx:
-            handoff_drain.append(pkt)
+            if (dext and pkt.dest_id not in cand_rec_map) or ((not dext) and pkt.dest_id not in cand_sched_set):
+                return CommitOutcome("Rejected", f"GATE3_DROPPED_INFLIGHT_DEST:{cid}:{pkt.dest_id}", v0)
+            handoff_drain.append(pkt_full)
     combos = list(itertools.product(*(x[1] for x in compat_per_node)))
     cand_focus_t = tuple((nid, cand_focus.get(nid)) for nid in sorted(cand_sched))
     if len(combos) > 1:
+        def _snap_key(s: Snapshot) -> Any:
+            return (
+                s.buckets,
+                s.focus,
+                tuple((p.channel_id, p.dest_id, p.dest_slot, p.arrival_tick - s.tick_idx, repr(p.value)) for p in s.buffers),
+                tuple((p.channel_id, p.dest_id, p.dest_slot, p.arrival_tick - s.tick_idx, repr(p.value)) for p in s.draining),
+            )
         snaps = [
             Snapshot(
                 version=cand_g.version,
@@ -284,21 +297,25 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
             )
             for cb in combos
         ]
-        frontier = [tuple(snaps)]
-        for _d in range(3):
-            nxt_f = []
-            for tup in frontier:
-                for fr in frames[:12]:
-                    outs = []
-                    nxts = []
-                    for si in tup:
-                        r = step_graph(cand_g, si, fr)
-                        outs.append(tuple((dl.channel_id, dl.receiver_id, dl.slot_name, dl.value) for dl in r.deliveries))
-                        nxts.append(r.snapshot_next)
-                    if len(set(outs)) > 1:
-                        return CommitOutcome("Rejected", "GATE3_AMBIGUOUS_HANDOFF", v0)
-                    nxt_f.append(tuple(nxts))
-            frontier = nxt_f[:16]
+        queue: List[Tuple[Snapshot, ...]] = [tuple(snaps)]
+        visited: Set[Any] = {tuple(_snap_key(si) for si in snaps)}
+        probe_frames = frames[:24]
+        while queue:
+            if len(visited) > 512:
+                return CommitOutcome("Rejected", "GATE3_HANDOFF_UNPROVEN_BUDGET", v0)
+            tup = queue.pop(0)
+            for fr in probe_frames:
+                outs, nxts = [], []
+                for si in tup:
+                    r = step_graph(cand_g, si, fr)
+                    outs.append((tuple(sorted(r.slot_deliveries.items())), r.receiver_overloads))
+                    nxts.append(r.snapshot_next)
+                if len(set(outs)) > 1:
+                    return CommitOutcome("Rejected", "GATE3_AMBIGUOUS_HANDOFF", v0)
+                nkey = tuple(_snap_key(si) for si in nxts)
+                if nkey not in visited:
+                    visited.add(nkey)
+                    queue.append(tuple(nxts))
     chosen = tuple((compat_per_node[i][0], combos[0][i]) for i in range(len(compat_per_node)))
     fin_snap = Snapshot(
         version=cand_g.version,

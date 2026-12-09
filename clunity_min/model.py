@@ -251,6 +251,11 @@ class InFlightPacket:
     arrival_tick: int
     value: Any
     emitted_version: int = 1
+    dest_slot: str = ""
+    dest_is_external: bool = False
+    immutable_old: bool = False
+    def to_json(self) -> Dict[str, Any]:
+        return {"arr": self.arrival_tick, "cid": self.channel_id, "did": self.dest_id, "dext": 1 if self.dest_is_external else 0, "dslot": self.dest_slot, "imm": 1 if self.immutable_old else 0, "sid": self.source_id, "val": encode_val(self.value), "ver": self.emitted_version}
 @dataclass(frozen=True)
 class Snapshot:
     version: int
@@ -271,17 +276,17 @@ def make_snapshot(graph: Graph, focus: Optional[Mapping[str, Optional[str]]] = N
     sorted_nids = sorted(graph.node_ids())
     bks = tuple((nid, graph.node(nid).init_bucket) for nid in sorted_nids)
     fcs = tuple((nid, fmap.get(nid, None)) for nid in sorted_nids)
-    init_bufs = tuple(
-        InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version)
-        for ch in sorted(graph.channels, key=lambda x: x.channel_id)
-        if ch.delay == 1 and ch.init_value is not None
-    )
+    init_bufs = tuple(InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
+                      for ch in sorted(graph.channels, key=lambda x: x.channel_id) if ch.delay == 1 and ch.init_value is not None)
     return Snapshot(graph.version, 0, 0, bks, fcs, init_bufs, ())
 @dataclass(frozen=True)
 class Frame:
     actions: Mapping[str, str] = field(default_factory=dict)
     external_inputs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     env_readings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    def to_json(self) -> Dict[str, Any]:
+        return {"act": dict(sorted(self.actions.items())), "env": {k: {fk: encode_val(fv) for fk, fv in sorted(d.items())} for k, d in sorted(self.env_readings.items())},
+                "ext": {k: {fk: encode_val(fv) for fk, fv in sorted(d.items())} for k, d in sorted(self.external_inputs.items())}}
 @dataclass(frozen=True)
 class ContractCase:
     case_id: str
@@ -292,6 +297,10 @@ class ContractCase:
     expected_seq: Tuple[Any, ...]
     focus: Optional[Tuple[Tuple[str, Optional[str]], ...]] = None
     channel_init: Tuple[InFlightPacket, ...] = ()
+    def to_json(self) -> Dict[str, Any]:
+        return {"ch_init": [p.to_json() for p in self.channel_init], "exp": [None if v is None else encode_val(v) for v in self.expected_seq],
+                "focus": None if self.focus is None else [[k, v] for k, v in sorted(self.focus)], "frames": [f.to_json() for f in self.frames],
+                "id": self.case_id, "init_b": [[k, v] for k, v in sorted(self.init_buckets)], "rec": self.receiver_id, "slot": self.slot_name}
 @dataclass(frozen=True)
 class TaskContract:
     contract_id: str
@@ -301,6 +310,9 @@ class TaskContract:
     immutable_old: bool = False
     rmse_cap: Optional[int] = None
     max_err_cap: Optional[int] = None
+    def to_json(self) -> Dict[str, Any]:
+        return {"cases": [c.to_json() for c in self.cases], "id": self.contract_id, "imm": 1 if self.immutable_old else 0,
+                "mcap": self.max_err_cap, "rcap": self.rmse_cap, "rec": self.receiver_id, "slot": self.slot_name}
 @dataclass(frozen=True)
 class Receipt:
     uid: str

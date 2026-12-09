@@ -38,25 +38,12 @@ def _drain_pipe_contracts(live: LiveSystem, cand_g: Graph) -> Tuple[TaskContract
     for ch in cand_g.channels:
         if ch.delay == 1 and ch.immutable_old and ch.channel_id in bufs:
             pkt = bufs[ch.channel_id]
-            out.append(
-                TaskContract(
-                    contract_id=f"drain_{ch.channel_id}",
-                    receiver_id=pkt.dest_id,
-                    slot_name=ch.dest_slot,
-                    cases=(
-                        ContractCase(
-                            case_id=f"drain_case_{ch.channel_id}",
-                            init_buckets=tuple((nid, 0) for nid in all_nids),
-                            frames=(Frame(actions={nid: cand_g.node(nid).actions[0] for nid in all_nids}),),
-                            receiver_id=pkt.dest_id,
-                            slot_name=ch.dest_slot,
-                            expected_seq=(pkt.value,),
-                            focus=tuple((nid, focus.get(nid)) for nid in all_nids),
-                            channel_init=(InFlightPacket(pkt.channel_id, pkt.source_id, pkt.dest_id, 0, pkt.value, cand_g.version),),
-                        ),
-                    ),
-                )
-            )
+            out.append(TaskContract(
+                contract_id=f"drain_{ch.channel_id}", receiver_id=pkt.dest_id, slot_name=ch.dest_slot,
+                cases=(ContractCase(f"drain_case_{ch.channel_id}", tuple((nid, 0) for nid in all_nids), (Frame(actions={nid: cand_g.node(nid).actions[0] for nid in all_nids}),),
+                                    pkt.dest_id, ch.dest_slot, (pkt.value,), tuple((nid, focus.get(nid)) for nid in all_nids),
+                                    (InFlightPacket(pkt.channel_id, pkt.source_id, pkt.dest_id, 0, pkt.value, cand_g.version, pkt.dest_slot or ch.dest_slot, pkt.dest_is_external or ch.dest_is_external, pkt.immutable_old or ch.immutable_old),)),),
+            ))
     return tuple(out)
 def _submit_candidate(
     live: LiveSystem,
@@ -148,23 +135,13 @@ class UnifiedBrain:
             new_focus = dict(live.snapshot.focus_map())
             new_focus[target_node] = rw.chosen_principal
             # Re-solve parameters on episodes updated with the newly discovered focus
-            rewired_eps = tuple(
-                (
-                    Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, tuple(sorted(new_focus.items())), s.buffers, s.draining),
-                    frs,
-                    tgs,
-                )
-                for s, frs, tgs in episodes
-            )
+            rewired_eps = tuple(( Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, tuple(sorted(new_focus.items())), s.buffers, s.draining), frs, tgs) for s, frs, tgs in episodes )
             rewired_ct = (
                 TaskContract(
                     contract_id=new_contract.contract_id,
                     receiver_id=new_contract.receiver_id,
                     slot_name=new_contract.slot_name,
-                    cases=tuple(
-                        ContractCase(c.case_id, c.init_buckets, c.frames, c.receiver_id, c.slot_name, c.expected_seq, tuple(sorted(new_focus.items())), c.channel_init)
-                        for c in new_contract.cases
-                    ),
+                    cases=tuple(ContractCase(c.case_id, c.init_buckets, c.frames, c.receiver_id, c.slot_name, c.expected_seq, tuple(sorted(new_focus.items())), c.channel_init) for c in new_contract.cases ),
                     immutable_old=new_contract.immutable_old,
                     rmse_cap=new_contract.rmse_cap,
                     max_err_cap=new_contract.max_err_cap,
@@ -187,9 +164,7 @@ class UnifiedBrain:
                 use_anchor_init=budget.use_anchor_init,
             )
             ops_used += pb2.training_ops
-            out = _submit_candidate(
-                live, pb2.candidate_graph, rewired_ct, receipt_uids, "rewire_principal", f"{token_prefix}_rw", proposed_focus=new_focus
-            )
+            out = _submit_candidate(live, pb2.candidate_graph, rewired_ct, receipt_uids, "rewire_principal", f"{token_prefix}_rw", proposed_focus=new_focus )
             if out.status == "Committed":
                 return BrainOutcome("Committed", "rewire_principal", out, pb2, None, probes_used, ops_used)
             return BrainOutcome("Unknown", "rewire_principal", out, pb2, Obstruction("UNKNOWN", target_node, out.reason), probes_used, ops_used)
@@ -198,26 +173,18 @@ class UnifiedBrain:
             cap = g0.node(target_node).capacity_limit
             pm = None
             if len(sequential_actions) >= 2:
-                pm = discover_product_and_mitosis(
-                    g0, target_node, sequential_actions, probe_seq_fn, capacity_limit=cap, max_queries=max(40, budget.max_seq_queries), live_prefix=live_prefix
-                )
+                pm = discover_product_and_mitosis(g0, target_node, sequential_actions, probe_seq_fn, capacity_limit=cap, max_queries=max(40, budget.max_seq_queries), live_prefix=live_prefix )
                 probes_used += pm.probes_used
                 if pm.ok and pm.candidate_graph is not None:
-                    out = _submit_candidate(
-                        live, pm.candidate_graph, new_contract, receipt_uids, pm.edit_kind, f"{token_prefix}_pm", state_migration=pm.state_migration
-                    )
+                    out = _submit_candidate(live, pm.candidate_graph, new_contract, receipt_uids, pm.edit_kind, f"{token_prefix}_pm", state_migration=pm.state_migration )
                     if out.status == "Committed":
                         return BrainOutcome("Committed", pm.edit_kind, out, pb_rep, None, probes_used, ops_used)
                     return BrainOutcome("Unknown", pm.edit_kind, out, pb_rep, Obstruction("UNKNOWN", target_node, out.reason), probes_used, ops_used)
-            qo = refine_quotient_suffix(
-                g0, target_node, sequential_actions, probe_seq_fn, max_buckets=cap, max_queries=budget.max_seq_queries, seed=budget.learner_seed
-            )
+            qo = refine_quotient_suffix(g0, target_node, sequential_actions, probe_seq_fn, max_buckets=cap, max_queries=budget.max_seq_queries, seed=budget.learner_seed )
             probes_used += qo.probes_used
             if qo.ok and qo.candidate_graph is not None:
                 mig = ((target_node, ((0, 0),)),)
-                out = _submit_candidate(
-                    live, qo.candidate_graph, new_contract, receipt_uids, "quotient_refine", f"{token_prefix}_quot", state_migration=mig
-                )
+                out = _submit_candidate(live, qo.candidate_graph, new_contract, receipt_uids, "quotient_refine", f"{token_prefix}_quot", state_migration=mig )
                 if out.status == "Committed":
                     return BrainOutcome("Committed", "quotient_refine", out, pb_rep, None, probes_used, ops_used)
             if pm is not None and pm.obstruction is not None and pm.obstruction.kind == "COUPLED_INFEASIBLE":
@@ -228,9 +195,7 @@ class UnifiedBrain:
                 return BrainOutcome("Unknown", "quotient_refine", None, pb_rep, qo.obstruction, probes_used, ops_used)
         # Step 4: Insufficient single-node expressivity (no visible conflict, non-sequential) -> Grow homogeneous branches & Pullback!
         if allow_expressivity_growth and (conflict is None or conflict.kind == "EXPRESSIVITY_INSUFFICIENT"):
-            grown_g = grow_expressivity_branches(
-                g0, target_node, num_branches=budget.growth_branches, learnable_branches=False, seed=budget.learner_seed
-            )
+            grown_g = grow_expressivity_branches(g0, target_node, num_branches=budget.growth_branches, learnable_branches=False, seed=budget.learner_seed )
             grown_t_nodes = tuple(f"{target_node}_H{i + 1}" for i in range(budget.growth_branches)) + (target_node,)
             grown_w_caps = dict(budget.weight_caps or {})
             grown_b_caps = dict(budget.bias_caps or {})
@@ -266,9 +231,7 @@ class UnifiedBrain:
             if pb_g.obstruction.kind == "NONE":
                 live_b = live.snapshot.bucket_map()
                 mig = tuple((nid, ((live_b[nid], live_b[nid]),) if nid in live_b else ((0, 0),)) for nid in grown_t_nodes)
-                out = _submit_candidate(
-                    live, pb_g.candidate_graph, new_contract, receipt_uids, "grow_branch", f"{token_prefix}_gb", state_migration=mig
-                )
+                out = _submit_candidate(live, pb_g.candidate_graph, new_contract, receipt_uids, "grow_branch", f"{token_prefix}_gb", state_migration=mig )
                 if out.status == "Committed":
                     return BrainOutcome("Committed", "grow_branch", out, pb_g, None, probes_used, ops_used)
                 return BrainOutcome("Unknown", "grow_branch", out, pb_g, Obstruction("UNKNOWN", target_node, out.reason), probes_used, ops_used)

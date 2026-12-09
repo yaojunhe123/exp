@@ -2,14 +2,14 @@
   "first_seeds": {
     "equal_pole": {
       "ok": 1,
-      "ops": 774,
+      "ops": 1278,
       "seed": 9100,
       "zero_epoch_viol": 1
     },
     "lifelong": {
       "drain_ok": 1,
       "ok": 1,
-      "ops": 2856,
+      "ops": 6744,
       "r2_ok": 1,
       "r3_ok": 1,
       "seed": 9500
@@ -24,16 +24,18 @@
     },
     "smooth_1d": {
       "cl_r2": 996,
-      "cl_rmse": 19,
-      "mlp_rmse": 53,
+      "cl_rmse": 24,
+      "mlp_r2": 998,
+      "mlp_rmse": 17,
       "ok": 1,
       "ops": 779247,
       "seed": 9200
     },
     "smooth_2d": {
       "cl_r2": 989,
-      "cl_rmse": 22,
-      "mlp_rmse": 34,
+      "cl_rmse": 28,
+      "mlp_r2": 990,
+      "mlp_rmse": 27,
       "ok": 1,
       "ops": 4998240,
       "seed": 9250

@@ -1,7 +1,7 @@
 """Unified Minimal CLUnity Execution & Pure-Integer Pullback Engine."""
 from __future__ import annotations
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from .model import ABSENT, BIPOLAR_ZERO, Bipolar, Channel, Frame, Graph, InFlightPacket, Node, Obstruction, PortReadout, Snapshot, clamp, lcg_next, round_div
 SCALE: int = 4096
@@ -22,6 +22,7 @@ class StepResult:
     node_poles: Mapping[str, Bipolar]
     node_stress: Mapping[str, int]
     total_ops: int
+    slot_deliveries: Mapping[Tuple[str, str], Any] = field(default_factory=dict)
 @dataclass(frozen=True)
 class SupervisionTarget:
     tick_idx: int
@@ -89,19 +90,22 @@ def step_graph(graph: Graph, snapshot: Snapshot, frame: Frame) -> StepResult:
     staged_b, cur_pub, next_bufs = {}, {}, {}
     deliveries: List[Delivery] = []
     rec_slot_vals: Dict[Tuple[str, str], Bipolar] = {}
-    rec_slot_raw: Dict[Tuple[str, str], Any] = {}
+    rec_slot_is_bip: Dict[Tuple[str, str], bool] = {}
     node_poles, node_stress = {}, {}
     ops = 0
-    def _push_rec(ch: Channel, val: Any) -> None:
-        deliveries.append(Delivery(ch.channel_id, ch.source_id, ch.dest_id, ch.dest_slot, ch.delay, val, ch.immutable_old))
-        k = (ch.dest_id, ch.dest_slot)
-        rec_slot_raw[k] = val
+    def _push_rec(cid: str, sid: str, did: str, dslot: str, delay: int, val: Any, imm: bool) -> None:
+        deliveries.append(Delivery(cid, sid, did, dslot, delay, val, imm))
+        k = (did, dslot)
+        rec_slot_is_bip[k] = rec_slot_is_bip.get(k, False) or isinstance(val, Bipolar)
         rec_slot_vals[k] = rec_slot_vals.get(k, BIPOLAR_ZERO).add(_to_bipolar(val))
     for ch in channels:
         if ch.delay == 1 and ch.dest_is_external:
             pkt = buf_map.get(ch.channel_id)
             if pkt is not None and pkt.source_id == ch.source_id and pkt.dest_id == ch.dest_id and pkt.arrival_tick == cur_tick:
-                _push_rec(ch, pkt.value)
+                _push_rec(ch.channel_id, ch.source_id, ch.dest_id, ch.dest_slot, ch.delay, pkt.value, ch.immutable_old)
+    for pkt in sorted(snapshot.draining, key=lambda p: p.channel_id):
+        if pkt.arrival_tick == cur_tick and (pkt.dest_is_external or pkt.dest_id in rec_map):
+            _push_rec(pkt.channel_id, pkt.source_id, pkt.dest_id, pkt.dest_slot or "out", 1, pkt.value, pkt.immutable_old)
     for nid in sched:
         nd = graph.node(nid)
         q_b = cur_b[nid]
@@ -115,6 +119,9 @@ def step_graph(graph: Graph, snapshot: Snapshot, frame: Frame) -> StepResult:
             slot_vals[sid] = _to_bipolar(slot_vals[sid]).add(_to_bipolar(val)) if sid in slot_vals else val
         for sid, val in sorted(frame.external_inputs.get(nid, {}).items()):
             _acc(sid, val)
+        for pkt in sorted(snapshot.draining, key=lambda p: p.channel_id):
+            if pkt.arrival_tick == cur_tick and (not pkt.dest_is_external) and pkt.dest_id == nid and pkt.dest_slot in slot_map:
+                _acc(pkt.dest_slot, pkt.value)
         for ch in channels:
             if ch.dest_id != nid:
                 continue
@@ -148,24 +155,24 @@ def step_graph(graph: Graph, snapshot: Snapshot, frame: Frame) -> StepResult:
         if src_val is None:
             continue
         if ch.delay == 0 and ch.dest_is_external:
-            _push_rec(ch, src_val)
+            _push_rec(ch.channel_id, ch.source_id, ch.dest_id, ch.dest_slot, ch.delay, src_val, ch.immutable_old)
         elif ch.delay == 1:
-            next_bufs[ch.channel_id] = InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, cur_tick + 1, src_val, graph.version)
+            next_bufs[ch.channel_id] = InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, cur_tick + 1, src_val, graph.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
     overloads = []
     for rid, rec in sorted(rec_map.items()):
         for sname, (lo, hi) in rec.slot_caps.items():
-            if (rid, sname) in rec_slot_raw:
-                rv = rec_slot_raw[(rid, sname)]
-                nv = rv.net if isinstance(rv, Bipolar) else int(rv)
-                if nv < lo or nv > hi:
+            if (rid, sname) in rec_slot_vals:
+                sv = rec_slot_vals[(rid, sname)]
+                if sv.net < lo or sv.net > hi:
                     overloads.append((rid, sname))
                 scap = rec.stress_caps.get(sname)
-                if scap is not None and rec_slot_vals[(rid, sname)].stress > scap:
+                if scap is not None and sv.stress > scap:
                     overloads.append((rid, f"{sname}:stress"))
+    slot_delivs = {k: (v if rec_slot_is_bip[k] else v.net) for k, v in rec_slot_vals.items()}
     rem_drain = tuple(p for p in snapshot.draining if p.arrival_tick > cur_tick)
     nxt_snap = Snapshot(graph.version, cur_tick + 1, snapshot.live_step_seq + 1, tuple((n, staged_b[n]) for n in sorted(node_set)),
                         tuple((n, focus[n]) for n in sorted(node_set)), tuple(sorted(next_bufs.values(), key=lambda p: p.channel_id)), rem_drain)
-    return StepResult(nxt_snap, tuple(deliveries), tuple(overloads), node_poles, node_stress, ops)
+    return StepResult(nxt_snap, tuple(deliveries), tuple(overloads), node_poles, node_stress, ops, slot_delivs)
 @dataclass(frozen=True)
 class _EdgeRef:
     src_tick: int
@@ -194,7 +201,9 @@ class _TargRef:
     weight: int
     is_old: bool
     edges: Tuple[_EdgeRef, ...]
-    static_val_s: Any
+    stat_p_s: int
+    stat_n_s: int
+    has_static: bool
 @dataclass(frozen=True)
 class _CompiledEpisodes:
     schedule: Tuple[str, ...]
@@ -219,8 +228,11 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
         cur_b = snap0.bucket_map()
         buf_meta = {cid: (p.arrival_tick, "initial", -1, p.source_id, p.value) for cid, p in snap0.buffer_map().items()}
         deliv_edges: Dict[Tuple[int, str, str], List[_EdgeRef]] = {}
-        deliv_stat: Dict[Tuple[int, str, str], Any] = {}
+        deliv_sp: Dict[Tuple[int, str, str], int] = {}
+        deliv_sn: Dict[Tuple[int, str, str], int] = {}
+        deliv_hs: Set[Tuple[int, str, str]] = set()
         steps_all, ep_anchor, node_stat_net = [], {}, {}
+        rec_ids = set(graph.receiver_map().keys())
         for t, fr in enumerate(frames):
             cur_tick = snap0.tick_idx + t
             next_b, next_buf = {}, {}
@@ -232,8 +244,13 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
                         if bm[1] == "internal":
                             deliv_edges.setdefault(kd, []).append(_EdgeRef(bm[2], nid_to_idx[bm[3]], ch.source_field, out_is_bip[(bm[3], ch.source_field)]))
                         else:
-                            sv = bm[4]
-                            deliv_stat[kd] = Bipolar(sv.pos * SCALE, sv.neg * SCALE) if isinstance(sv, Bipolar) else int(sv) * SCALE
+                            px, nx = _accum_bipolar_val(bm[4], SCALE)
+                            deliv_sp[kd] = deliv_sp.get(kd, 0) + px; deliv_sn[kd] = deliv_sn.get(kd, 0) + nx; deliv_hs.add(kd)
+            for pkt in sorted(snap0.draining, key=lambda p: p.channel_id):
+                if pkt.arrival_tick == cur_tick and (pkt.dest_is_external or pkt.dest_id in rec_ids):
+                    kd = (t, pkt.dest_id, pkt.dest_slot or "out")
+                    px, nx = _accum_bipolar_val(pkt.value, SCALE)
+                    deliv_sp[kd] = deliv_sp.get(kd, 0) + px; deliv_sn[kd] = deliv_sn.get(kd, 0) + nx; deliv_hs.add(kd)
             t_steps: List[_StepRef] = []
             for n_idx, nid in enumerate(sched):
                 nd = graph.node(nid)
@@ -297,8 +314,8 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
                     if ch.source_is_external:
                         rmap = fr.env_readings.get(ch.source_id, {})
                         if ch.source_field in rmap:
-                            rv = rmap[ch.source_field]
-                            deliv_stat[kd] = Bipolar(rv.pos * SCALE, rv.neg * SCALE) if isinstance(rv, Bipolar) else int(rv) * SCALE
+                            px, nx = _accum_bipolar_val(rmap[ch.source_field], SCALE)
+                            deliv_sp[kd] = deliv_sp.get(kd, 0) + px; deliv_sn[kd] = deliv_sn.get(kd, 0) + nx; deliv_hs.add(kd)
                     elif ch.source_field in out_fields[ch.source_id]:
                         deliv_edges.setdefault(kd, []).append(_EdgeRef(t, nid_to_idx[ch.source_id], ch.source_field, out_is_bip[(ch.source_id, ch.source_field)]))
                 elif ch.delay == 1:
@@ -312,7 +329,9 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
             steps_all.append(tuple(t_steps))
         t_refs = tuple(_TargRef(tg.tick_idx, tg.receiver_id, tg.slot_name, tg.target_value, tg.weight, tg.is_old,
                                 tuple(deliv_edges.get((tg.tick_idx, tg.receiver_id, tg.slot_name), ())),
-                                deliv_stat.get((tg.tick_idx, tg.receiver_id, tg.slot_name))) for tg in targs)
+                                deliv_sp.get((tg.tick_idx, tg.receiver_id, tg.slot_name), 0),
+                                deliv_sn.get((tg.tick_idx, tg.receiver_id, tg.slot_name), 0),
+                                (tg.tick_idx, tg.receiver_id, tg.slot_name) in deliv_hs) for tg in targs)
         comp_eps.append((len(frames), tuple(steps_all), t_refs))
         anchor_vecs.append(ep_anchor)
     for _ in range(len(sched)):
@@ -324,7 +343,7 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
 def _forward_backward_compiled(
     cplan: _CompiledEpisodes, graph_t: Graph, trainable_set: Set[str],
     sh_b: Mapping[Tuple[str, int], Sequence[int]], sh_w: Mapping[Tuple[str, int, int], Sequence[int]], sh_ro: Mapping[Tuple[str, str], Sequence[int]],
-    *, ste_forward: bool = False, leaky_div: int = 0, w_caps: Mapping[str, int], b_caps: Mapping[str, int], ro_cap: int = 16, only_old: Optional[bool] = None,
+    *, ste_forward: bool = False, leaky_div: int = 0, w_caps: Mapping[str, int], b_caps: Mapping[str, int], ro_cap: int = 16, only_old: Optional[bool] = None, unit_old_idx: Optional[int] = None,
 ) -> Tuple[Dict[Tuple[str, int], List[int]], Dict[Tuple[str, int, int], List[int]], Dict[Tuple[str, str], List[int]], int, int]:
     """Unified scaled forward & reverse-mode pullback with unified P==N convex midpoint adjoint."""
     sched = cplan.schedule
@@ -353,7 +372,7 @@ def _forward_backward_compiled(
     gb = {k: [0, 0] for k in sh_b}
     gw = {k: [0, 0] for k in sh_w}
     gro = {k: [0, 0, 0] for k in sh_ro}
-    loss_s, ops = 0, 0
+    loss_s, ops, old_cnt = 0, 0, 0
     for T, steps_by_tick, targs in cplan.episodes:
         pub_vals: Dict[Tuple[int, int, str], Any] = {}
         z_cache: Dict[Tuple[int, int], Tuple[int, int, int, int, int]] = {}
@@ -401,13 +420,33 @@ def _forward_backward_compiled(
         g_sf: Dict[Tuple[int, int, str], int] = {}
         g_bf: Dict[Tuple[int, int, str], Tuple[int, int]] = {}
         for tg in targs:
+            if unit_old_idx is not None:
+                if not tg.is_old:
+                    continue
+                is_pick = (old_cnt == unit_old_idx); old_cnt += 1
+                if not is_pick:
+                    continue
+                for e in tg.edges:
+                    kf = (e.src_tick, e.src_idx, e.src_field)
+                    if e.src_is_bipolar:
+                        op_v, on_v = g_bf.get(kf, (0, 0)); g_bf[kf] = (op_v + SCALE, on_v - SCALE)
+                    else:
+                        g_sf[kf] = g_sf.get(kf, 0) + SCALE
+                continue
             if only_old is not None and tg.is_old != only_old:
                 continue
-            pred_s = pub_vals[(tg.edges[-1].src_tick, tg.edges[-1].src_idx, tg.edges[-1].src_field)] if tg.edges else (tg.static_val_s if tg.static_val_s is not None else 0)
+            pred_p, pred_n = tg.stat_p_s, tg.stat_n_s
+            for e in tg.edges:
+                rv = pub_vals[(e.src_tick, e.src_idx, e.src_field)]
+                if e.src_is_bipolar:
+                    pred_p += rv[0]; pred_n += rv[1]
+                elif rv >= 0:
+                    pred_p += rv
+                else:
+                    pred_n += -rv
             wt = tg.weight
             if isinstance(tg.target_val, Bipolar):
-                pb = pred_s if isinstance(pred_s, tuple) else (max(0, int(pred_s)), max(0, -int(pred_s)))
-                dp, dn = pb[0] - tg.target_val.pos * SCALE, pb[1] - tg.target_val.neg * SCALE
+                dp, dn = pred_p - tg.target_val.pos * SCALE, pred_n - tg.target_val.neg * SCALE
                 loss_s += wt * round_div(dp * dp + dn * dn, SCALE)
                 for e in tg.edges:
                     kf = (e.src_tick, e.src_idx, e.src_field)
@@ -417,7 +456,7 @@ def _forward_backward_compiled(
                         g_sf[kf] = g_sf.get(kf, 0) + (wt * dp if pub_vals[kf] >= 0 else -wt * dn)
             else:
                 ti = int(tg.target_val)
-                e0 = tg.edges[-1] if tg.edges else None
+                e0 = tg.edges[0] if (len(tg.edges) == 1 and not tg.has_static) else None
                 src_ro = nodes[e0.src_idx].output_map().get(e0.src_field) if e0 is not None else None
                 if src_ro is not None and src_ro.threshold is not None:
                     zp_c, zn_c, tau_c, ep_c, en_c = z_cache[(e0.src_tick, e0.src_idx)]
@@ -429,14 +468,14 @@ def _forward_backward_compiled(
                     elif ti == 0 and m_s >= 0:
                         viol = m_s + (SCALE // 2); loss_s += wt * round_div(viol * viol, SCALE); g_sf[kf] = g_sf.get(kf, 0) + wt * viol
                 else:
-                    diff_s = int(pred_s) - ti * SCALE
+                    diff_s = (pred_p - pred_n) - ti * SCALE
                     loss_s += wt * round_div(diff_s * diff_s, SCALE)
                     gs = wt * diff_s
                     if gs != 0:
                         for e in tg.edges:
                             kf = (e.src_tick, e.src_idx, e.src_field)
                             if e.src_is_bipolar:
-                                op_v, on_v = g_bf.get(kf, (0, 0)); g_bf[kf] = (op_v + gs, on_v)
+                                op_v, on_v = g_bf.get(kf, (0, 0)); g_bf[kf] = (op_v + gs, on_v - gs)
                             else:
                                 g_sf[kf] = g_sf.get(kf, 0) + gs
         for t in range(T - 1, -1, -1):
@@ -513,14 +552,19 @@ def _eval_exact_graph(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
     failed: List[int] = []
     for ep_i, (snap0, frames, targs) in enumerate(episodes):
         cur_s = Snapshot(graph.version, snap0.tick_idx, snap0.live_step_seq, snap0.buckets, snap0.focus, snap0.buffers, snap0.draining)
-        delivs = []
+        deliv_slots: List[Mapping[Tuple[str, str], Any]] = []
         for fr in frames:
             sr = step_graph(graph, cur_s, fr)
-            ops += sr.total_ops; delivs.append(sr.deliveries); cur_s = sr.snapshot_next
+            ops += sr.total_ops; deliv_slots.append(sr.slot_deliveries); cur_s = sr.snapshot_next
         bad = False
         for tg in targs:
-            pred = next((d.value for d in delivs[tg.tick_idx] if d.receiver_id == tg.receiver_id and d.slot_name == tg.slot_name), None)
-            err = (abs(_to_bipolar(pred or BIPOLAR_ZERO).pos - tg.target_value.pos) + abs(_to_bipolar(pred or BIPOLAR_ZERO).neg - tg.target_value.neg)) if isinstance(tg.target_value, Bipolar) else abs((int(pred) if pred is not None else 0) - int(tg.target_value))
+            pred = deliv_slots[tg.tick_idx].get((tg.receiver_id, tg.slot_name), ABSENT)
+            if tg.target_value is None:
+                err = 0 if pred is ABSENT else 1
+            elif pred is ABSENT:
+                err = (tg.target_value.pos + tg.target_value.neg + 1) if isinstance(tg.target_value, Bipolar) else (abs(int(tg.target_value)) + 1)
+            else:
+                err = (abs(_to_bipolar(pred).pos - tg.target_value.pos) + abs(_to_bipolar(pred).neg - tg.target_value.neg)) if isinstance(tg.target_value, Bipolar) else abs((pred.net if isinstance(pred, Bipolar) else int(pred)) - int(tg.target_value))
             if err != 0:
                 if tg.is_old:
                     old_e += 1
@@ -706,11 +750,7 @@ def detect_same_visible_conflict(graph: Graph, episodes: Sequence[Tuple[Snapshot
         _s, active_chs = resolve_schedule_and_channels(graph, snap0.focus_map())
         vis_sources = sorted({(ch.source_id, ch.source_field) for ch in active_chs if ch.source_is_external})
         ext = tuple((nid, tuple(sorted((k, v.pos if isinstance(v, Bipolar) else v, v.neg if isinstance(v, Bipolar) else 0) for k, v in d.items()))) for nid, d in sorted(fr.external_inputs.items()))
-        env_vis = tuple(
-            (sid, sf, (rv.pos, rv.neg) if isinstance(rv, Bipolar) else (rv, 0))
-            for sid, sf in vis_sources
-            for rv in (fr.env_readings.get(sid, {}).get(sf),)
-        )
+        env_vis = tuple((sid, sf, (rv.pos, rv.neg) if isinstance(rv, Bipolar) else (rv, 0)) for sid, sf in vis_sources for rv in (fr.env_readings.get(sid, {}).get(sf),) )
         for tg in targs:
             if tg.is_old:
                 continue
@@ -838,7 +878,7 @@ def run_pullback_revision(
                         base_s = 1 if (j % 2 == 0) else -1
                         sgn = 1 if is_hid else (base_s if r_idx == 1 else -base_s)
                         sh_w[(nid, q, j)] = _proj(sgn * u_w[nid] * SCALE, 0, wc, nid in pure_stress)
-                    elif r_idx == 0 and (len(trainable_nodes) == 1 or (w0.pos != 0 or w0.neg != 0)):
+                    elif r_idx == 0:
                         sh_w[(nid, q, j)] = [w0.pos * SCALE, w0.neg * SCALE]
                     else:
                         rng = lcg_next(rng)
@@ -871,13 +911,21 @@ def run_pullback_revision(
             )
             tot_ops += ep_ops
             if (not net_locked) and has_general_old:
-                gb_o, gw_o, gro_o, old_l_s, o_ops = _forward_backward_compiled(
-                    cplan, graph0, tset, sh_b, sh_w, sh_ro, ste_forward=use_ste, leaky_div=leak_d, w_caps=w_caps, b_caps=b_caps, ro_cap=ro_cap, only_old=True
-                )
+                gb_o, gw_o, gro_o, old_l_s, o_ops = _forward_backward_compiled(cplan, graph0, tset, sh_b, sh_w, sh_ro, ste_forward=use_ste, leaky_div=leak_d, w_caps=w_caps, b_caps=b_caps, ro_cap=ro_cap, only_old=True )
                 tot_ops += o_ops
-                g_new_f = [gb[k][ip] for k in sorted(sh_b) for ip in (0, 1)] + [gw[k][ip] for k in sorted(sh_w) for ip in (0, 1)] + [gro[k][ip] for k in sorted(sh_ro) for ip in (0, 1, 2)]
+                g_proj = [gb[k][ip] for k in sorted(sh_b) for ip in (0, 1)] + [gw[k][ip] for k in sorted(sh_w) for ip in (0, 1)] + [gro[k][ip] for k in sorted(sh_ro) for ip in (0, 1, 2)]
                 g_old_f = [gb_o[k][ip] for k in sorted(sh_b) for ip in (0, 1)] + [gw_o[k][ip] for k in sorted(sh_w) for ip in (0, 1)] + [gro_o[k][ip] for k in sorted(sh_ro) for ip in (0, 1, 2)]
-                g_proj = _project_nullspace_vec(g_new_f, g_old_f)
+                basis: List[List[int]] = []
+                n_old_rows = sum(1 for _T, _s, ts in cplan.episodes for tg in ts if tg.is_old)
+                for oi in range(min(n_old_rows, 12)):
+                    gb_u, gw_u, gro_u, _, u_ops = _forward_backward_compiled(cplan, graph0, tset, sh_b, sh_w, sh_ro, ste_forward=use_ste, leaky_div=leak_d, w_caps=w_caps, b_caps=b_caps, ro_cap=ro_cap, unit_old_idx=oi )
+                    tot_ops += u_ops
+                    row = [gb_u[k][ip] for k in sorted(sh_b) for ip in (0, 1)] + [gw_u[k][ip] for k in sorted(sh_w) for ip in (0, 1)] + [gro_u[k][ip] for k in sorted(sh_ro) for ip in (0, 1, 2)]
+                    for u_vec in basis:
+                        row = _project_nullspace_vec(row, u_vec)
+                    if any(v != 0 for v in row):
+                        basis.append(row)
+                        g_proj = _project_nullspace_vec(g_proj, row)
                 if old_l_s > 0:
                     g_proj = [gp + 2 * go for gp, go in zip(g_proj, g_old_f)]
                 pos = 0
@@ -920,16 +968,17 @@ def run_pullback_revision(
                     nv, m_ro[k][ip], v_ro[k][ip] = _step_ema(vals[ip], m_ro[k][ip], v_ro[k][ip], g, 1, lr_m)
                     vals[ip] = clamp(nv, -ro_cap * SCALE, ro_cap * SCALE)
             freq = 15 if len(trainable_nodes) > 1 else 5
-            if (ep % freq == 0) or (ep == n_epochs):
+            check_now = (ep % freq == 0) or (ep == n_epochs)
+            if check_now or net_locked or has_general_old:
                 ib, iw, iro = align_gauges(graph0, trainable_nodes, sh_b, sh_w, sh_ro, w_caps, b_caps, net_locked, stress_nodes, cplan)
                 cg = _build_updated_graph(graph0, trainable_nodes, ib, iw, iro, new_ver)
-                if small_cap_multi:
+                if small_cap_multi and check_now:
                     cg = prune_dead_nodes(cg, graph0, trainable_nodes, episodes, cplan, stress_nodes, net_locked)
                 scc = _eval_exact_graph(cg, episodes)
                 tot_ops += scc[7]; old_viol_log.append(scc[0])
-                if _rank(scc) < best_rk:
+                if check_now and _rank(scc) < best_rk:
                     best_rk, best_sc, best_g = _rank(scc), scc, cg
-                if small_lattice and scc[0] == 0 and scc[1] == 0:
+                if small_lattice and check_now and scc[0] == 0 and scc[1] == 0:
                     break
         if small_lattice and best_sc[0] == 0 and best_sc[1] == 0:
             break

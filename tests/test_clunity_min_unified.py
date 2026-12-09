@@ -736,3 +736,173 @@ def test_clunity_min_ultimate_lifelong_4_regime_continuous_run() -> None:
     assert dm4[("OLD_RX", "v")] == 3  # Previous tick net(Bipolar(5,2)) = 3 delivered on delay=1!
     assert dm4[("OLD_EXT", "v")] == 2
     assert dm4[("NEW_RX", "y")] == 2
+
+
+def test_clunity_min_audit_p0_gates_drain_handoff_and_confluence() -> None:
+    """Covers every P0 audit counterexample: old-contract tamper, stale receipt, drain delivery, tick-4 handoff, confluent overload & confluent bipolar backprop, missing-delivery precision reject."""
+    from clunity_min import Proposal, check_and_commit
+    from clunity_min.kernel import _eval_exact_graph
+
+    oracle = OracleAuthority("p0_audit")
+
+    # 1. Immutable old contract content digest (same contract_id & ncases, altered expected_seq and flipped immutable_old=False) + stale previous-tick receipt
+    g_imm = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (), (Bipolar(1, 0),), ((),), (PortReadout("out"),)),),
+        (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),),
+        (Receiver("OUT", {"out": (-64, 64)}),),
+    )
+    old_ct = TaskContract("imm_1", "OUT", "out", (ContractCase("c0", (("A", 0),), (Frame(),), "OUT", "out", (1,)),), immutable_old=True)
+    live1 = LiveSystem(g_imm, make_snapshot(g_imm), oracle, old_contracts=(old_ct,))
+    r_prev = oracle.issue(uid="stale_r", version=1, tick_idx=0, live_step_seq=0, source_id="E", receiver_id="OUT", slot_name="out", observed_value=1)
+    live1.registered_receipts["stale_r"] = r_prev
+    live1.step_live(Frame())
+    uids_fresh = _issue_uid_seq(oracle, live1, 500)
+    cand2 = g_imm.replace_node(Node("A", 1, 4, 0, ("STEP",), (), (Bipolar(2, 0),), ((),), (PortReadout("out"),)))
+    # Stale receipt check
+    p_stale = Proposal("ps", 1, "tok_s", cand2, (("A", None),), (old_ct,), (), ("stale_r",), (("A", ((0, 0),)),), "param_patch")
+    assert check_and_commit(live1, p_stale).status == "Stale"
+    # Tampered expected_seq=(2,) + immutable_old=False with same contract_id
+    tampered_ct = TaskContract("imm_1", "OUT", "out", (ContractCase("c0", (("A", 0),), (Frame(),), "OUT", "out", (2,)),), immutable_old=False)
+    p_tamp = Proposal("pt", 1, "tok_t", cand2, (("A", None),), (tampered_ct,), (), uids_fresh, (("A", ((0, 0),)),), "param_patch")
+    res_tamp = check_and_commit(live1, p_tamp)
+    assert res_tamp.status == "Rejected" and "IMMUTABLE_CONTRACT_TAMPERED" in res_tamp.reason
+
+    # 2. Removed-channel delay=1 draining delivery of value=7 AND reject when destination missing
+    g_dr = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (), (Bipolar(7, 0),), ((),), (PortReadout("out"),)),),
+        (Channel("ch_rm", "A", "out", "OUT", "out", delay=1, dest_is_external=True),),
+        (Receiver("OUT", {"out": (-64, 64)}),),
+    )
+    live_dr = LiveSystem(g_dr, make_snapshot(g_dr), oracle)
+    live_dr.step_live(Frame())  # Latches 7 into ch_rm arriving at tick=1
+    assert len(live_dr.snapshot.buffers) == 1 and live_dr.snapshot.buffers[0].value == 7
+    cand_no_ch = Graph(2, g_dr.nodes, (), g_dr.receivers)
+    res_dr = check_and_commit(live_dr, Proposal("p_dr", 1, "tok_dr", cand_no_ch, (("A", None),), (), (), _issue_uid_seq(oracle, live_dr, 501), (("A", ((0, 0),)),), "rewire"))
+    assert res_dr.status == "Committed"
+    sr_dr = live_dr.step_live(Frame())
+    assert sr_dr.slot_deliveries[("OUT", "out")] == 7
+    # Dropping destination receiver MUST reject!
+    live_dr2 = LiveSystem(g_dr, make_snapshot(g_dr), oracle)
+    live_dr2.step_live(Frame())
+    cand_no_rx = Graph(2, g_dr.nodes, (), ())
+    res_drop = check_and_commit(live_dr2, Proposal("p_d2", 1, "tok_d2", cand_no_rx, (("A", None),), (), (), _issue_uid_seq(oracle, live_dr2, 502), (("A", ((0, 0),)),), "rewire"))
+    assert res_drop.status == "Rejected" and "DROPPED_INFLIGHT_DEST" in res_drop.reason
+
+    # 3. Tick-4 diverging hot handoff MUST be rejected (previous fixed 3-depth BFS missed this!)
+    # Chain 0 -> 1 -> 2 -> 3(0) vs 4 -> 5 -> 6 -> 7(9)
+    trans_div = ((0, "STEP", (), 1), (1, "STEP", (), 2), (2, "STEP", (), 3), (3, "STEP", (), 3),
+                 (4, "STEP", (), 5), (5, "STEP", (), 6), (6, "STEP", (), 7), (7, "STEP", (), 7))
+    biases_div = (Bipolar(0, 0), Bipolar(0, 0), Bipolar(0, 0), Bipolar(0, 0), Bipolar(0, 0), Bipolar(0, 0), Bipolar(0, 0), Bipolar(9, 0))
+    g_div = Graph(1, (Node("A", 8, 8, 0, ("STEP",), (), biases_div, tuple(() for _ in range(8)), (PortReadout("out"),), (), trans_div),),
+                  (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-64, 64)}),))
+    live_div = LiveSystem(g_div, make_snapshot(g_div), oracle)
+    live_div.compatible_buckets = {"A": (0, 4)}
+    res_div = check_and_commit(live_div, Proposal("p_div", 1, "tok_div", g_div.replace_node(g_div.node("A"), 2), (("A", None),), (), (), _issue_uid_seq(oracle, live_div, 503), (("A", ((0, 0), (4, 4))),), "q"))
+    assert res_div.status == "Rejected" and res_div.reason == "GATE3_AMBIGUOUS_HANDOFF"
+    # True bisimilar pair (0 and 4 both loop identically with output 5) MUST commit!
+    trans_bis = ((0, "STEP", (), 0), (4, "STEP", (), 4))
+    g_bis = Graph(1, (Node("A", 8, 8, 0, ("STEP",), (), tuple(Bipolar(5, 0) for _ in range(8)), tuple(() for _ in range(8)), (PortReadout("out"),), (), trans_bis),),
+                  (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-64, 64)}),))
+    live_bis = LiveSystem(g_bis, make_snapshot(g_bis), oracle)
+    live_bis.compatible_buckets = {"A": (0, 4)}
+    assert check_and_commit(live_bis, Proposal("p_bis", 1, "tok_bis", g_bis.replace_node(g_bis.node("A"), 2), (("A", None),), (), (), _issue_uid_seq(oracle, live_bis, 504), (("A", ((0, 0), (4, 4))),), "q")).status == "Committed"
+
+    # 4. Confluent overload (1 + 1 = 2 > cap 1) MUST fail Gate 4 + confluent bipolar (2,1)+(3,2)=(5,3) zero residual & gradient
+    g_ov = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (), (Bipolar(1, 0),), ((),), (PortReadout("o1"), PortReadout("o2"))),),
+        (Channel("c1", "A", "o1", "OUT", "s", dest_is_external=True), Channel("c2", "A", "o2", "OUT", "s", dest_is_external=True)),
+        (Receiver("OUT", {"s": (-1, 1)}),),
+    )
+    sr_ov = step_graph(g_ov, make_snapshot(g_ov), Frame())
+    assert sr_ov.slot_deliveries[("OUT", "s")] == 2 and ("OUT", "s") in sr_ov.receiver_overloads
+    live_ov = LiveSystem(g_ov, make_snapshot(g_ov), oracle)
+    res_ov = check_and_commit(live_ov, Proposal("p_ov", 1, "tok_ov", g_ov.replace_node(g_ov.node("A"), 2), (("A", None),), (), (), _issue_uid_seq(oracle, live_ov, 505), (("A", ((0, 0),)),), "p"))
+    assert res_ov.status == "Rejected" and "GATE4_RECEIVER_OVERLOAD" in res_ov.reason
+
+    g_bip = Graph(
+        1,
+        (
+            Node("N1", 1, 4, 0, ("STEP",), (), (Bipolar(2, 1),), ((),), (PortReadout("o", "bipolar"),)),
+            Node("N2", 1, 4, 0, ("STEP",), (), (Bipolar(3, 2),), ((),), (PortReadout("o", "bipolar"),)),
+        ),
+        (Channel("c1", "N1", "o", "OUT", "s", dest_is_external=True), Channel("c2", "N2", "o", "OUT", "s", dest_is_external=True)),
+        (Receiver("OUT", {"s": (-64, 64)}),),
+    )
+    ep_bip = (make_snapshot(g_bip), (Frame(),), (SupervisionTarget(0, "OUT", "s", Bipolar(5, 3)),))
+    assert _eval_exact_graph(g_bip, (ep_bip,))[1] == 0
+    gb_b, _, _, loss_b, _ = _forward_backward_compiled(
+        _compile_episodes(g_bip, (ep_bip,)), g_bip, {"N1", "N2"},
+        {("N1", 0): [2 * SCALE, 1 * SCALE], ("N2", 0): [3 * SCALE, 2 * SCALE]}, {}, {},
+        w_caps={"N1": 8, "N2": 8}, b_caps={"N1": 8, "N2": 8},
+    )
+    assert loss_b == 0 and gb_b[("N1", 0)] == [0, 0] and gb_b[("N2", 0)] == [0, 0]
+
+    # 5. Precision contract missing delivery MUST be rejected (not scored as 0!)
+    g_miss = Graph(1, (Node("A", 1, 4, 0, ("STEP",), (), (Bipolar(1, 0),), ((),), (PortReadout("out"),)),), (), (Receiver("OUT", {"out": (-64, 64)}),))
+    live_m = LiveSystem(g_miss, make_snapshot(g_miss), oracle)
+    prec_ct = TaskContract("p_miss", "OUT", "out", (ContractCase("m0", (("A", 0),), (Frame(),), "OUT", "out", (0,)),), rmse_cap=5)
+    res_m = check_and_commit(live_m, Proposal("pm", 1, "tok_m", g_miss.replace_node(g_miss.node("A"), 2), (("A", None),), (), (prec_ct,), _issue_uid_seq(oracle, live_m, 506), (("A", ((0, 0),)),), "p"))
+    assert res_m.status == "Rejected" and "MISSING_DELIVERY" in res_m.reason
+
+
+def test_clunity_min_audit_p1_structure_order_depth10_and_ker_j_old() -> None:
+    """Covers P1 audit counterexamples: alphabet-order invariance on 2x2 with 3 actions, depth-10 state discovery, unmatched live_prefix UNKNOWN, and exact ker(J_old) at zero old loss."""
+    from clunity_min.structure import discover_product_and_mitosis, refine_quotient_suffix
+
+    # 1. Order invariance: 2x2 system with ("L1", "L2", "R") vs ("R", "L1", "L2") where L1 toggles, L2 sets to 1, R toggles right
+    def _prod_3act(seq: Tuple[str, ...]) -> int:
+        lv, rv = 0, 0
+        for a in seq:
+            if a == "L1":
+                lv ^= 1
+            elif a == "L2":
+                lv = 1
+            elif a == "R":
+                rv ^= 1
+        return 10 * lv + rv
+    g_2x2 = Graph(1, (Node("A", 1, 8, 0, ("L1", "L2", "R")),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-64, 64)}),))
+    o_a = discover_product_and_mitosis(g_2x2, "A", ("L1", "L2", "R"), _prod_3act, capacity_limit=8, max_queries=320)
+    o_b = discover_product_and_mitosis(g_2x2, "A", ("R", "L1", "L2"), _prod_3act, capacity_limit=8, max_queries=320)
+    assert o_a.ok and o_b.ok and o_a.edit_kind == "factor_in_node" == o_b.edit_kind
+
+    # 2. Depth-10 state discovery (11-cycle single action)
+    def _m11(seq: Tuple[str, ...]) -> int:
+        return 1 if (len(seq) % 11) == 10 else 0
+    g_m11 = Graph(1, (Node("A", 1, 14, 0, ("INC",)),), (Channel("co", "A", "out", "OUT", "out", dest_is_external=True),), (Receiver("OUT", {"out": (-16, 16)}),))
+    qo11 = refine_quotient_suffix(g_m11, "A", ("INC",), _m11, max_buckets=14, max_queries=300)
+    assert qo11.ok and qo11.num_states == 11 and qo11.max_depth_used >= 9
+
+    # 3. Unmatched live_prefix MUST return UNKNOWN (not silent (0,0) migration)
+    def _odd_m2x2(seq: Tuple[str, ...]) -> int:
+        if seq == ("BAD",):
+            return 99  # impossible signature under discovered 2x2 model
+        return _prod_3act(seq)
+    o_unm = discover_product_and_mitosis(g_2x2, "A", ("L1", "L2", "R"), _odd_m2x2, capacity_limit=8, max_queries=320, live_prefix=("BAD",))
+    assert (not o_unm.ok) and o_unm.obstruction is not None and o_unm.obstruction.kind == "UNKNOWN" and "live_prefix_unmatched" in str(o_unm.obstruction.witness)
+
+    # 4. General old contract ker(J_old) at ZERO initial old loss -> strictly 0 violations EVERY epoch!
+    g_ker = Graph(
+        1,
+        (
+            Node("H", 1, 4, 0, ("STEP",), (InputPort("x0", 0, 8), InputPort("x1", 0, 8)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(0, 0)),), (PortReadout("o_old", "scalar", 1, -1, 0, immutable_old=True),)),
+            Node("A", 1, 4, 0, ("STEP",), (InputPort("xh", -64, 64, accepts_external=False), InputPort("x1", 0, 8)), (Bipolar(0, 0),), ((Bipolar(1, 0), Bipolar(0, 0)),), (PortReadout("o_new", "scalar", 1, -1, 0),)),
+        ),
+        (
+            Channel("ch_ha", "H", "o_old", "A", "xh"),
+            Channel("co", "H", "o_old", "OLD_RX", "v", dest_is_external=True, immutable_old=True),
+            Channel("cn", "A", "o_new", "NEW_RX", "v", dest_is_external=True),
+        ),
+        (Receiver("OLD_RX", {"v": (-256, 256)}), Receiver("NEW_RX", {"v": (-256, 256)})),
+    )
+    # Initial: H has w=(1,0) already satisfying y_old = x0 (0 loss at ep=0!), A learns xh + 3*x1 while H stays in ker(J_old) -> 0 old violations every epoch!
+    s0 = make_snapshot(g_ker)
+    ep_k = tuple(
+        (s0, (Frame(external_inputs={"H": {"x0": x0, "x1": x1}, "A": {"x1": x1}}),), (SupervisionTarget(0, "OLD_RX", "v", x0, is_old=True), SupervisionTarget(0, "NEW_RX", "v", x0 + 3 * x1)))
+        for x0, x1 in ((1, 0), (2, 1), (0, 2), (3, 1))
+    )
+    rep_k = run_pullback_revision(g_ker, ep_k, trainable_nodes=("H", "A"), max_param=6, n_epochs=60, n_restarts=1, learner_seed=1)
+    assert rep_k.obstruction.kind == "NONE" and rep_k.train_exact_errors == 0
+    assert len(rep_k.old_violations_per_epoch) >= 1 and all(v == 0 for v in rep_k.old_violations_per_epoch)

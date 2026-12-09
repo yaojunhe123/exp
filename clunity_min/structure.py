@@ -69,7 +69,7 @@ def _discover_orbit(
         nonlocal best_depth
         frontier: List[Tuple[str, ...]] = [()]
         seen_s: Set[Tuple[str, ...]] = {()}
-        lim = max_depth if len(sub_acts) <= 1 else min(max_depth, 3)
+        lim = max(max_depth, max_states - 1) if len(sub_acts) <= 1 else min(max_depth, 3)
         for a in sub_acts:
             for sf in suffixes:
                 if sf:
@@ -153,10 +153,7 @@ def refine_quotient_suffix(
         reps, trans, _sfs, max_depth = _discover_orbit(alphabet, query, max_buckets + 1, max_depth=8)
         if len(reps) > max_buckets:
             out_m = {i: query(rp) for i, rp in enumerate(reps[:max_buckets])}
-            return QuotientOutcome(
-                False, None, len(reps), queries, max_depth, trans, out_m, tuple(reps[:max_buckets]),
-                Obstruction("CAPACITY_WALL", target_node, (len(reps), max_buckets)),
-            )
+            return QuotientOutcome(False, None, len(reps), queries, max_depth, trans, out_m, tuple(reps[:max_buckets]), Obstruction("CAPACITY_WALL", target_node, (len(reps), max_buckets)), )
         n_q = len(reps)
         out_of = {q: query(reps[q]) for q in range(n_q)}
         nd = graph.node(target_node)
@@ -198,13 +195,17 @@ def discover_product_and_mitosis(
         n_a = len(alphabet)
         if n_a < 2:
             return ProductMitosisOutcome(False, None, "unknown", (), queries, 0, (), Obstruction("UNKNOWN", target_node))
-        half = n_a // 2
+        canon_alpha = tuple(sorted(alphabet))
         bipartitions: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = []
-        for mask in itertools.combinations(range(n_a), half):
-            al = tuple(alphabet[i] for i in mask)
-            ar = tuple(alphabet[i] for i in range(n_a) if i not in mask)
-            if (ar, al) not in bipartitions:
-                bipartitions.append((al, ar))
+        seen_bp: Set[Tuple[Tuple[str, ...], Tuple[str, ...]]] = set()
+        for k in range(1, n_a // 2 + 1):
+            for mask in itertools.combinations(range(n_a), k):
+                al = tuple(canon_alpha[i] for i in mask)
+                ar = tuple(canon_alpha[i] for i in range(n_a) if i not in mask)
+                key_bp = (al, ar) if al <= ar else (ar, al)
+                if key_bp not in seen_bp:
+                    seen_bp.add(key_bp)
+                    bipartitions.append((al, ar))
         def _step_model(st: Tuple[int, int], sf: Tuple[str, ...], t_l: Mapping[Tuple[int, str], int], t_r: Mapping[Tuple[int, str], int], al: Tuple[str, ...]) -> Tuple[int, int]:
             li, ri = st
             for act in sf:
@@ -213,6 +214,8 @@ def discover_product_and_mitosis(
                 else:
                     ri = t_r[(ri, act)]
             return li, ri
+        saw_coupled = False
+        coupled_dims: Tuple[int, ...] = ()
         for al, ar in bipartitions:
             u_prefs, t_l, l_sfs, _dl = _discover_orbit(al, query, max(capacity_limit + 2, 16), max_depth=6)
             v_prefs, t_r, r_sfs, _dr = _discover_orbit(ar, query, max(capacity_limit + 2, 16), max_depth=6)
@@ -242,12 +245,18 @@ def discover_product_and_mitosis(
                 if coupled:
                     break
             if coupled:
-                return ProductMitosisOutcome(False, None, "coupled", (nl, nr), queries, 0, (), Obstruction("COUPLED_INFEASIBLE", target_node, (nl, nr)))
+                saw_coupled = True
+                if not coupled_dims:
+                    coupled_dims = (nl, nr)
+                continue
             cell_sigs = {(i, j): tuple(cell_outs[_step_model((i, j), sf, t_l, t_r, al)] for sf in check_sfs) for i in range(nl) for j in range(nr)}
             if len(set(cell_sigs.values())) != nl * nr:
                 continue
             live_sig = tuple(query(live_prefix + sf) for sf in check_sfs)
-            live_ij = next(((i, j) for (i, j), sg in cell_sigs.items() if sg == live_sig), (0, 0))
+            matches = [(i, j) for (i, j), sg in cell_sigs.items() if sg == live_sig]
+            if len(matches) != 1:
+                return ProductMitosisOutcome(False, None, "unknown", (nl, nr), queries, 0, (), Obstruction("UNKNOWN", target_node, f"live_prefix_unmatched:{len(matches)}"))
+            live_ij = matches[0]
             live_q = live_ij[0] * nr + live_ij[1]
             nd = graph.node(target_node)
             total_states = nl * nr
@@ -256,10 +265,7 @@ def discover_product_and_mitosis(
                 r_rules = tuple((j, a, (), t_r[(j, a)]) for j in range(nr) for a in ar) + tuple((j, a, (), j) for j in range(nr) for a in al)
                 ft = FactoredTransition((nl, nr), (l_rules, r_rules))
                 biases = tuple(Bipolar.signed(cell_outs[(i, j)]) for i in range(nl) for j in range(nr))
-                flat_trans = tuple(
-                    (i * nr + j, a, (), (t_l[(i, a)] * nr + j) if a in al else (i * nr + t_r[(j, a)]))
-                    for i in range(nl) for j in range(nr) for a in alphabet
-                )
+                flat_trans = tuple((i * nr + j, a, (), (t_l[(i, a)] * nr + j) if a in al else (i * nr + t_r[(j, a)])) for i in range(nl) for j in range(nr) for a in alphabet )
                 new_nd = Node(nd.node_id, total_states, nd.capacity_limit, 0, tuple(alphabet), nd.input_ports, biases,
                               tuple(tuple(BIPOLAR_ZERO for _ in nd.input_ports) for _ in range(total_states)), nd.outputs, nd.input_conds, flat_trans, ft, nd.candidate_principals, nd.action_source)
                 return ProductMitosisOutcome(True, graph.replace_node(new_nd), "factor_in_node", (nl, nr), queries, 0, ((target_node, ((0, live_q),)),), None)
@@ -282,6 +288,8 @@ def discover_product_and_mitosis(
                 cand_g = Graph(graph.version + 1, tuple(r_nd if n.node_id == target_node else n for n in graph.nodes) + (hl_nd,), graph.channels + (ch_lr,), graph.receivers)
                 mig = ((target_node, ((0, live_ij[1]),)), (hl_id, ((0, live_ij[0]),)))
                 return ProductMitosisOutcome(True, cand_g, "mitosis_split", (nl, nr), queries, 1, mig, None)
+        if saw_coupled:
+            return ProductMitosisOutcome(False, None, "coupled", coupled_dims, queries, 0, (), Obstruction("COUPLED_INFEASIBLE", target_node, coupled_dims))
         return ProductMitosisOutcome(False, None, "unknown", (), queries, 0, (), Obstruction("UNKNOWN", target_node))
     except TimeoutError:
         return ProductMitosisOutcome(False, None, "unknown", (), queries, 0, (), Obstruction("UNKNOWN", target_node, "query_budget_exhausted"))
@@ -313,10 +321,7 @@ def grow_expressivity_branches(
         rng = lcg_next(rng)
         b_init = Bipolar.signed(((rng >> 16) % 3) - 1)
         ro_h = PortReadout("h_out", "scalar", 1, 0, 0, 1, learnable=learnable_branches)
-        branch_nodes.append(
-            Node(bid, 1, tgt.capacity_limit, 0, tgt.actions, tgt.input_ports, (b_init,), (tuple(w_init),), (ro_h,),
-                 (), tuple((0, act, (), 0) for act in tgt.actions))
-        )
+        branch_nodes.append(Node(bid, 1, tgt.capacity_limit, 0, tgt.actions, tgt.input_ports, (b_init,), (tuple(w_init),), (ro_h,), (), tuple((0, act, (), 0) for act in tgt.actions)) )
         for ch in incoming:
             new_chs.append(Channel(f"{ch.channel_id}_to_{bid}", ch.source_id, ch.source_field, bid, ch.dest_slot, ch.delay, ch.principal_bound, False, ch.source_is_external, ch.init_value, ch.immutable_old))
         sname = f"in_h{bi + 1}"
