@@ -387,21 +387,48 @@ def validate_and_commit_phase2_proposal(
         if pred_outs != outs:
             return CommitOutcomeV2("Rejected", "COUPLING_CONTRADICTS_INDEPENDENCE", live_graph.gp.graph_version)
 
-    # Gate C1: Exhaustive cross-intervention proof when factored or physically split
     alpha = tuple(a for a in gp0.node_program("N0").actions if a != "READ")
+    alpha_set = set(alpha)
+    node_ids_t = tuple(node_ids)
+    pos_map = {nid: idx for idx, nid in enumerate(node_ids_t)}
+    reset_tuple = tuple(cand_gp.node_program(nid).init_bucket for nid in node_ids_t)
     if has_factored or is_split:
         if is_split:
-            if len(node_ids) != 2:
+            if len(node_ids) != 2 or "N0" not in node_ids:
                 return CommitOutcomeV2("Rejected", "EXPECTED_TWO_CHILD_NODES", live_graph.gp.graph_version)
-            n_L = cand_gp.node_program("N0_L").num_buckets if "N0_L" in node_ids else cand_gp.node_program(node_ids[0]).num_buckets
-            n_R = cand_gp.node_program("N0").num_buckets if "N0" in node_ids else cand_gp.node_program(node_ids[1]).num_buckets
+            nid_R = "N0"
+            nid_L = [nid for nid in node_ids if nid != "N0"][0]
+            n_L = cand_gp.node_program(nid_L).num_buckets
+            n_R = cand_gp.node_program(nid_R).num_buckets
         else:
+            nid_L = ""
+            nid_R = "N0"
             ft = cand_gp.node_program("N0").factored_transition
-            assert ft is not None and len(ft.factors) == 2
+            if (
+                ft is None
+                or len(ft.factors) != 2
+                or cand_gp.node_program("N0").num_buckets != ft.factors[0].domain_size * ft.factors[1].domain_size
+            ):
+                return CommitOutcomeV2("Rejected", "INVALID_FACTORED_TRANSITION", live_graph.gp.graph_version)
             n_L, n_R = ft.factors[0].domain_size, ft.factors[1].domain_size
 
         if n_L < 2 or n_R < 2:
             return CommitOutcomeV2("Rejected", "TRIVIAL_FACTOR_SIZE", live_graph.gp.graph_version)
+
+        def _encode_lr(i: int, j: int) -> Tuple[int, ...]:
+            if is_split:
+                st = [0, 0]
+                st[pos_map[nid_L]] = i
+                st[pos_map[nid_R]] = j
+                return tuple(st)
+            return (i * n_R + j,)
+
+        def _decode_lr(st: Tuple[int, ...]) -> Tuple[int, int]:
+            if is_split:
+                return st[pos_map[nid_L]], st[pos_map[nid_R]]
+            return divmod(st[0], n_R)
+
+        init_L, init_R = _decode_lr(reset_tuple)
 
         u_prefs = [tuple(str(x) for x in u) for u in factor_cert_meta.get("u_prefixes", ())]
         v_prefs = [tuple(str(x) for x in v) for v in factor_cert_meta.get("v_prefixes", ())]
@@ -409,83 +436,130 @@ def validate_and_commit_phase2_proposal(
         sep_R = [tuple(str(x) for x in w) for w in factor_cert_meta.get("sep_R", ())]
         aL = tuple(str(x) for x in factor_cert_meta.get("alpha_L", ()))
         aR = tuple(str(x) for x in factor_cert_meta.get("alpha_R", ()))
+        aL_set = set(aL)
+        aR_set = set(aR)
         if (
             len(u_prefs) != n_L
             or len(v_prefs) != n_R
             or len(sep_L) != n_L
             or len(sep_R) != n_R
-            or set(aL) | set(aR) != set(alpha)
-            or set(aL) & set(aR)
+            or not aL_set
+            or not aR_set
+            or (aL_set | aR_set) != alpha_set
+            or bool(aL_set & aR_set)
         ):
             return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:bad_meta", live_graph.gp.graph_version)
 
-        # Independently verify sep_L separates every L state uniquely (with >= 2 output values if variable)
-        for i in range(n_L):
-            outs_i = _sim_candidate_sequence(
-                cand_gp,
-                proposed_focus,
-                sep_L[i],
-                init_buckets=({"N0": 0, "N0_L": i} if is_split else {"N0": i * n_R}),
-            )
-            others = [
-                _sim_candidate_sequence(
-                    cand_gp,
-                    proposed_focus,
-                    sep_L[i],
-                    init_buckets=({"N0": 0, "N0_L": i2} if is_split else {"N0": i2 * n_R}),
-                )
-                for i2 in range(n_L)
-                if i2 != i
-            ]
-            if outs_i in others or len(set(outs_i)) < 2:
-                return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:weak_sep_L", live_graph.gp.graph_version)
-        for j in range(n_R):
-            outs_j = _sim_candidate_sequence(
-                cand_gp,
-                proposed_focus,
-                sep_R[j],
-                init_buckets=({"N0": j, "N0_L": 0} if is_split else {"N0": j}),
-            )
-            others = [
-                _sim_candidate_sequence(
-                    cand_gp,
-                    proposed_focus,
-                    sep_R[j],
-                    init_buckets=({"N0": j2, "N0_L": 0} if is_split else {"N0": j2}),
-                )
-                for j2 in range(n_R)
-                if j2 != j
-            ]
-            if outs_j in others or len(set(outs_j)) < 2:
-                return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:weak_sep_R", live_graph.gp.graph_version)
+        for seq_L in list(u_prefs) + list(sep_L):
+            if not all(act in aL_set for act in seq_L):
+                return CommitOutcomeV2("Rejected", "INVALID_FACTOR_PREFIX_SCOPE:left_uses_non_aL", live_graph.gp.graph_version)
+        for seq_R in list(v_prefs) + list(sep_R):
+            if not all(act in aR_set for act in seq_R):
+                return CommitOutcomeV2("Rejected", "INVALID_FACTOR_PREFIX_SCOPE:right_uses_non_aR", live_graph.gp.graph_version)
 
-        # Simulate (u_i + v_j + (a,)) on cand_gp and verify EVERY cell is backed by registered receipts
         cache_step: Dict[Tuple[Tuple[int, ...], str], Tuple[Tuple[int, ...], int]] = {}
         from native_clunity_v2.learner.r3_online_factor import _step_graph_cached
 
-        pos_map = {nid: idx for idx, nid in enumerate(node_ids)}
+        # Verify candidate graph itself has genuine factor independence across all (i, j, a)
+        trans_grid: Dict[Tuple[int, int, str], Tuple[int, int]] = {}
+        for i in range(n_L):
+            for a in aL:
+                i_nxts: Set[int] = set()
+                for j in range(n_R):
+                    nxt, _ = _step_graph_cached(cand_gp, proposed_focus, node_ids_t, _encode_lr(i, j), a, cache_step)
+                    i_nxt, j_nxt = _decode_lr(nxt)
+                    if j_nxt != j:
+                        return CommitOutcomeV2("Rejected", "INVALID_PRODUCT_STRUCTURE:aL_mutates_R", live_graph.gp.graph_version)
+                    i_nxts.add(i_nxt)
+                    trans_grid[(i, j, a)] = (i_nxt, j_nxt)
+                if len(i_nxts) != 1:
+                    return CommitOutcomeV2("Rejected", "INVALID_PRODUCT_STRUCTURE:aL_depends_on_R", live_graph.gp.graph_version)
+        for j in range(n_R):
+            for a in aR:
+                j_nxts: Set[int] = set()
+                for i in range(n_L):
+                    nxt, _ = _step_graph_cached(cand_gp, proposed_focus, node_ids_t, _encode_lr(i, j), a, cache_step)
+                    i_nxt, j_nxt = _decode_lr(nxt)
+                    if i_nxt != i:
+                        return CommitOutcomeV2("Rejected", "INVALID_PRODUCT_STRUCTURE:aR_mutates_L", live_graph.gp.graph_version)
+                    j_nxts.add(j_nxt)
+                    trans_grid[(i, j, a)] = (i_nxt, j_nxt)
+                if len(j_nxts) != 1:
+                    return CommitOutcomeV2("Rejected", "INVALID_PRODUCT_STRUCTURE:aR_depends_on_L", live_graph.gp.graph_version)
+
+        def _sim_trace_from_state(st0: Tuple[int, ...], seq: Tuple[str, ...]) -> Tuple[int, ...]:
+            cur = st0
+            outs_l: List[int] = []
+            for act in seq + ("READ",):
+                cur, ov = _step_graph_cached(cand_gp, proposed_focus, node_ids_t, cur, act, cache_step)
+                outs_l.append(ov)
+            return tuple(outs_l)
+
+        # Independently verify sep_L separates every L state across ALL j, and sep_R separates every R state across ALL i
         for i in range(n_L):
             for j in range(n_R):
+                outs_i = _sim_trace_from_state(_encode_lr(i, j), sep_L[i])
+                others_i = {
+                    _sim_trace_from_state(_encode_lr(i2, j), sep_L[i])
+                    for i2 in range(n_L)
+                    if i2 != i
+                }
+                if outs_i in others_i or len(set(outs_i)) < 2:
+                    return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:weak_sep_L", live_graph.gp.graph_version)
+        for j in range(n_R):
+            for i in range(n_L):
+                outs_j = _sim_trace_from_state(_encode_lr(i, j), sep_R[j])
+                others_j = {
+                    _sim_trace_from_state(_encode_lr(i, j2), sep_R[j])
+                    for j2 in range(n_R)
+                    if j2 != j
+                }
+                if outs_j in others_j or len(set(outs_j)) < 2:
+                    return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:weak_sep_R", live_graph.gp.graph_version)
+
+        def _replay_from_reset(seq: Tuple[str, ...]) -> Tuple[int, ...]:
+            cur = reset_tuple
+            for act in seq:
+                cur, _ = _step_graph_cached(cand_gp, proposed_focus, node_ids_t, cur, act, cache_step)
+            return cur
+
+        seen_u_states: Set[Tuple[int, int]] = set()
+        for i in range(n_L):
+            lr_u = _decode_lr(_replay_from_reset(u_prefs[i]))
+            if lr_u != (i, init_R) or lr_u in seen_u_states:
+                return CommitOutcomeV2("Rejected", f"INVALID_FACTOR_PREFIX_STATE_MAPPING:u_{i}", live_graph.gp.graph_version)
+            seen_u_states.add(lr_u)
+
+        seen_v_states: Set[Tuple[int, int]] = set()
+        for j in range(n_R):
+            lr_v = _decode_lr(_replay_from_reset(v_prefs[j]))
+            if lr_v != (init_L, j) or lr_v in seen_v_states:
+                return CommitOutcomeV2("Rejected", f"INVALID_FACTOR_PREFIX_STATE_MAPPING:v_{j}", live_graph.gp.graph_version)
+            seen_v_states.add(lr_v)
+
+        covered_transitions: Set[Tuple[int, int, str]] = set()
+        covered_base_seqs: Set[Tuple[str, ...]] = set()
+        for i in range(n_L):
+            for j in range(n_R):
+                uv = u_prefs[i] + v_prefs[j]
+                if _decode_lr(_replay_from_reset(uv)) != (i, j):
+                    return CommitOutcomeV2("Rejected", f"INVALID_FACTOR_PREFIX_STATE_MAPPING:uv_{i}_{j}", live_graph.gp.graph_version)
                 for a in alpha:
-                    if is_split:
-                        cur_l = [0, 0]
-                        cur_l[pos_map["N0_L"]] = i
-                        cur_l[pos_map["N0"]] = j
-                        cur = tuple(cur_l)
-                    else:
-                        cur = (i * n_R + j,)
-                    nxt, _ = _step_graph_cached(cand_gp, proposed_focus, tuple(node_ids), cur, a, cache_step)
-                    if is_split:
-                        i_nxt = nxt[pos_map["N0_L"]]
-                        j_nxt = nxt[pos_map["N0"]]
-                    else:
-                        i_nxt, j_nxt = divmod(nxt[0], n_R)
-                    base = u_prefs[i] + v_prefs[j] + (a,)
+                    base = uv + (a,)
+                    st_after = _replay_from_reset(base)
+                    i_nxt, j_nxt = _decode_lr(st_after)
+                    if (i_nxt, j_nxt) != trans_grid[(i, j, a)]:
+                        return CommitOutcomeV2("Rejected", f"INVALID_FACTOR_PREFIX_STATE_MAPPING:step_{i}_{j}_{a}", live_graph.gp.graph_version)
                     seqL = base + sep_L[i_nxt]
                     seqR = base + sep_R[j_nxt]
                     comb = base + sep_L[i_nxt] + sep_R[j_nxt]
                     if not (prefix_covered(comb) or (prefix_covered(seqL) and prefix_covered(seqR))):
                         return CommitOutcomeV2("Rejected", f"INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:{i},{j},{a}", live_graph.gp.graph_version)
+                    covered_transitions.add((i, j, a))
+                    covered_base_seqs.add(base)
+
+        if len(covered_transitions) != n_L * n_R * len(alpha) or len(covered_base_seqs) != n_L * n_R * len(alpha):
+            return CommitOutcomeV2("Rejected", "INSUFFICIENT_CROSS_INTERVENTION_EVIDENCE:incomplete_distinct_coverage", live_graph.gp.graph_version)
 
     # Gate C2: Capacity wall verification when splitting physically (> 1 node)
     if is_split:
@@ -499,12 +573,19 @@ def validate_and_commit_phase2_proposal(
         wall_wits = capacity_wall_witness.get("witnesses", ())
         if len(wall_prefs) < max_buckets + 1:
             return CommitOutcomeV2("Rejected", "INVALID_CAPACITY_WALL_WITNESS:too_few_prefixes", live_graph.gp.graph_version)
+        if len(set(wall_prefs[: max_buckets + 1])) != max_buckets + 1:
+            return CommitOutcomeV2("Rejected", "INVALID_CAPACITY_WALL_WITNESS:duplicate_prefix", live_graph.gp.graph_version)
+        for wp in wall_prefs[: max_buckets + 1]:
+            if not all(act in alpha_set for act in wp):
+                return CommitOutcomeV2("Rejected", "INVALID_CAPACITY_WALL_WITNESS:illegal_action", live_graph.gp.graph_version)
         pair_map = {(int(ia), int(ib)): tuple(str(x) for x in w) for ia, ib, w, _y1, _y2 in wall_wits}
         for ia in range(max_buckets + 1):
             for ib in range(ia + 1, max_buckets + 1):
                 w = pair_map.get((ia, ib))
                 if w is None:
                     return CommitOutcomeV2("Rejected", f"INVALID_CAPACITY_WALL_WITNESS:missing_pair_{ia}_{ib}", live_graph.gp.graph_version)
+                if not all(act in alpha_set for act in w):
+                    return CommitOutcomeV2("Rejected", "INVALID_CAPACITY_WALL_WITNESS:illegal_action", live_graph.gp.graph_version)
                 v1 = lookup_prefix_out(wall_prefs[ia] + w)
                 v2 = lookup_prefix_out(wall_prefs[ib] + w)
                 if v1 is None or v2 is None or v1 == v2:
@@ -519,11 +600,11 @@ def validate_and_commit_phase2_proposal(
         return CommitOutcomeV2("Rejected", "HANDOFF_STATE_INCONSISTENT_WITH_LIVE_HISTORY", live_graph.gp.graph_version)
 
     # Assemble Gate 1 old_contracts (in-flight ch_old_pipe continuity) & Gate 2 new_contracts (all probe traces)
-    init_zero_buckets = tuple((nid, 0) for nid in node_ids)
+    init_reset_buckets = tuple((nid, cand_gp.node_program(nid).init_bucket) for nid in node_ids)
     cases_new = [
         ContractCaseV2(
             case_id=f"{proposal_id}_pr_{idx_p}",
-            init_buckets=init_zero_buckets,
+            init_buckets=init_reset_buckets,
             action_sequence=tuple(seq) + ("READ",),
             receiver_id="OUT",
             field_name="out",
@@ -671,7 +752,10 @@ def run_isolated_product_mitosis_episode(
     live_commits_committed = 0
     live_commits_rejected = 0
     first_commit_tick = -1
+    first_commit_in_flight_pkt_value = -1
+    first_commit_prev_true_y = -1
     first_post_commit_mix_ok = 0
+    first_post_commit_old_pipe_task_ok = 0
     in_flight_old_pkt_preserved = 0
     in_flight_old_pkt_delivered = 0
     expected_commit_pipe_val: Optional[int] = None
@@ -748,6 +832,9 @@ def run_isolated_product_mitosis_episode(
                         first_post_commit_mix_ok = 1 if mix_ok else 0
                         if (not ov_any) and expected_commit_pipe_val is not None and pred_pipe == expected_commit_pipe_val:
                             in_flight_old_pkt_delivered = 1
+                        first_post_commit_old_pipe_task_ok = 1 if pipe_ok else 0
+                        first_commit_in_flight_pkt_value = int(expected_commit_pipe_val) if expected_commit_pipe_val is not None else -1
+                        first_commit_prev_true_y = int(prev_true_y)
                     else:
                         if not mix_ok:
                             post_commit_steady_loss += 1
@@ -969,8 +1056,11 @@ def run_isolated_product_mitosis_episode(
         "exact_match": solved,
         "failure_reason": "SOLVED" if (solved and failure_reason == "OK") else (failure_reason if failure_reason != "OK" else str(learner_telemetry.get("outcome_status", "UNSOLVED"))),
         "false_independence_commit": false_indep_commit,
+        "first_commit_in_flight_pkt_value": first_commit_in_flight_pkt_value,
+        "first_commit_prev_true_y": first_commit_prev_true_y,
         "first_commit_tick": first_commit_tick,
         "first_post_commit_mix_ok": first_post_commit_mix_ok,
+        "first_post_commit_old_pipe_task_ok": first_post_commit_old_pipe_task_ok,
         "group_name": group_name,
         "handoff_wait_unknown_count": int(learner_telemetry.get("handoff_wait_unknown_count", 0)),
         "host_commits_committed": live_commits_committed,

@@ -5,17 +5,22 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from clunity_ref_v2 import ExternalFrameV2, assert_no_floats
+from clunity_ref_v2 import ExternalFrameV2, GraphProgramV2, NodeProgram, TransitionEntry, assert_no_floats
 from native_clunity_v2.envs import (
     ALL_V2_STAGES,
     compute_exact_max_distinguishing_depth,
+    evaluate_product_referee,
     generate_deep_hidden_state_task_v2,
     generate_product_mitosis_4x5_task_v2,
     run_isolated_deep_state_episode,
     run_isolated_product_mitosis_episode,
     validate_and_commit_phase2_proposal,
 )
-from native_clunity_v2.envs.phase2_product_mitosis import _build_initial_product_live_graph
+from native_clunity_v2.envs.phase2_product_mitosis import (
+    ProductMitosisTaskV2,
+    _build_initial_product_live_graph,
+    _sim_candidate_sequence,
+)
 from native_clunity_v2.learner.r3_online_factor import discover_and_certify_product_factors, recover_compatible_live_states
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -495,3 +500,374 @@ def test_phase2_redteam_commit_gate_all_six_attack_vectors():
         allow_product_factor=True, allow_mitosis=False,
     )
     assert out_a6.status == "Rejected" and out_a6.reason == "COUPLING_CONTRADICTS_INDEPENDENCE"
+
+
+def test_phase2_redteam_p0_duplicate_prefix_aliasing_and_hidden_coupling_k8():
+    """Reproduces P0 exploit at K=8: aliased u_prefs/v_prefs with partial real coverage + hidden coupling MUST reject."""
+    task_base = generate_product_mitosis_4x5_task_v2(5000, coupled=False, max_queries=220)
+    probe_db: Dict[Tuple[str, ...], Tuple[int, ...]] = {}
+
+    def q_fn(seq: Tuple[str, ...]) -> Tuple[int, ...]:
+        outs = task_base.run_probe_seq(seq)
+        probe_db[seq] = outs
+        return outs
+
+    gp0_8, _ = _build_initial_product_live_graph(task_base, max_buckets=8)
+    out_8 = discover_and_certify_product_factors(
+        task_base.alpha,
+        q_fn,
+        base_gp=gp0_8,
+        node_capacity=8,
+        max_ep_len=task_base.max_ep_len,
+        allow_mitosis=True,
+        query_counter_fn=lambda: (len(probe_db), sum(len(s) + 1 for s in probe_db)),
+        rng_seed=1,
+    )
+    assert out_8.candidate_gp is not None
+    gp_k8 = out_8.candidate_gp
+    focus_k8 = {"N0": "N0_L", "N0_L": None}
+    meta = dict(out_8.factor_cert_meta)
+    u_prefs = [tuple(str(x) for x in u) for u in meta["u_prefixes"]]
+    v_prefs = [tuple(str(x) for x in v) for v in meta["v_prefixes"]]
+    sep_L = [tuple(str(x) for x in w) for w in meta["sep_L"]]
+    sep_R = [tuple(str(x) for x in w) for w in meta["sep_R"]]
+    aL = tuple(str(x) for x in meta["alpha_L"])
+    aR = tuple(str(x) for x in meta["alpha_R"])
+
+    # Pick a target cell (i_hit, j_hit, a_hit) avoided by capacity-wall prefixes+witnesses
+    wall_prefs = [tuple(str(x) for x in p) for p in out_8.capacity_wall_witness["prefixes"]]
+    wall_seqs = [wall_prefs[ia] + tuple(str(x) for x in w) for ia, _ib, w, _y1, _y2 in out_8.capacity_wall_witness["witnesses"]] + [
+        wall_prefs[ib] + tuple(str(x) for x in w) for _ia, ib, w, _y1, _y2 in out_8.capacity_wall_witness["witnesses"]
+    ]
+
+    def trace_true_edges(task_obj: ProductMitosisTaskV2, seq: Tuple[str, ...]) -> Set[Tuple[Tuple[int, int], str]]:
+        s = task_obj.reset_state
+        seen: Set[Tuple[Tuple[int, int], str]] = set()
+        for a in seq:
+            seen.add((s, a))
+            s = task_obj.trans[(s, a)]
+        return seen
+
+    wall_edges: Set[Tuple[Tuple[int, int], str]] = set()
+    for ws in wall_seqs:
+        wall_edges |= trace_true_edges(task_base, ws)
+
+    def end_true_state(seq: Tuple[str, ...]) -> Tuple[int, int]:
+        s = task_base.reset_state
+        for a in seq:
+            s = task_base.trans[(s, a)]
+        return s
+
+    chosen_hit: Optional[Tuple[int, int, str, Tuple[int, int]]] = None
+    for i_c in range(len(u_prefs) - 1, -1, -1):
+        for j_c in range(len(v_prefs) - 1, -1, -1):
+            st_c = end_true_state(u_prefs[i_c] + v_prefs[j_c])
+            for a_c in aL:
+                if (st_c, a_c) not in wall_edges:
+                    chosen_hit = (i_c, j_c, a_c, st_c)
+                    break
+            if chosen_hit is not None:
+                break
+        if chosen_hit is not None:
+            break
+    assert chosen_hit is not None
+    i_hit, j_hit, a_hit, s_hit = chosen_hit
+
+    # Construct single-cell coupled twin mutating R on (s_hit, a_hit)
+    bad_trans = dict(task_base.trans)
+    sl_nxt, sr_nxt = bad_trans[(s_hit, a_hit)]
+    bad_trans[(s_hit, a_hit)] = (sl_nxt, (sr_nxt + 1) % task_base.n_R)
+    task_coupled_twin = ProductMitosisTaskV2(
+        stage_id=task_base.stage_id,
+        seed=task_base.seed,
+        coupled=True,
+        alpha=task_base.alpha,
+        n_L=task_base.n_L,
+        n_R=task_base.n_R,
+        reset_state=task_base.reset_state,
+        live_init_state=task_base.live_init_state,
+        trans=bad_trans,
+        state_out=task_base.state_out,
+        live_actions=task_base.live_actions,
+        max_queries=task_base.max_queries,
+        max_ep_len=task_base.max_ep_len,
+        coupling_cell=(s_hit[0], s_hit[1], a_hit),
+        task_summary=dict(task_base.task_summary),
+    )
+
+    ref_bad = evaluate_product_referee(gp_k8, focus_k8, task_coupled_twin, eval_seed=945000)
+    assert ref_bad["referee_exact_match"] == 0 and ref_bad["referee_seq_correct"] < ref_bad["referee_seq_total"]
+
+    # Register ONLY receipts consistent with task_coupled_twin that omit prefixes routed via u_prefs[i_hit]
+    safe_seqs = [
+        sq
+        for sq in sorted(probe_db.keys(), key=lambda x: (len(x), x))
+        if (not u_prefs[i_hit] or sq[: len(u_prefs[i_hit])] != u_prefs[i_hit])
+        and task_coupled_twin.run_probe_seq(sq) == _sim_candidate_sequence(gp_k8, focus_k8, sq)
+    ]
+
+    def has_prefix_cov(seqs: Sequence[Tuple[str, ...]], targ: Tuple[str, ...]) -> bool:
+        L = len(targ)
+        return any(len(s) >= L and s[:L] == targ for s in seqs)
+
+    real_covered = sum(
+        1
+        for i in range(len(u_prefs))
+        for j in range(len(v_prefs))
+        for a in task_base.alpha
+        if any(
+            has_prefix_cov(safe_seqs, u_prefs[i] + v_prefs[j] + (a,) + suf)
+            for suf in (sep_L[0], sep_L[1], sep_L[2], sep_L[3])
+        )
+    )
+    assert real_covered < 80
+
+    gp0_exp, lg_exp = _build_initial_product_live_graph(task_coupled_twin, max_buckets=8)
+    pmap_exp: Dict[str, Tuple[Tuple[str, ...], Tuple[int, ...]]] = {}
+    uids_exp: List[str] = []
+    for idx_s, sq in enumerate(safe_seqs):
+        outs_s = task_coupled_twin.run_probe_seq(sq)
+        uid = f"p0_pr_{idx_s}"
+        rec = lg_exp.oracle.issue_receipt(
+            receipt_uid=uid,
+            graph_version=lg_exp.gp.graph_version,
+            tick_idx=lg_exp.snapshot.tick_idx,
+            live_step_seq=lg_exp.snapshot.live_step_seq,
+            direction="probe",
+            task_scope="mix_deliver",
+            source_id="N0",
+            target_id="OUT",
+            request_id=f"p0_{idx_s}",
+            request_payload=(),
+            observed_value=outs_s[-1],
+            delivery_ok=True,
+            actual_cost_ops=1,
+        )
+        lg_exp.record_receipt(rec)
+        pmap_exp[uid] = (sq, outs_s)
+        uids_exp.append(uid)
+
+    hist_exp: List[Tuple[str, int]] = []
+    s_tr = task_base.live_init_state
+    for t in range(14):
+        act = task_base.live_actions[t]
+        lg_exp.step_live(ExternalFrameV2(actions={"N0": act}))
+        hist_exp.append((act, int(task_base.state_out[s_tr])))
+        s_tr = task_base.trans[(s_tr, act)]
+    compat_exp, uniq_exp = recover_compatible_live_states(gp_k8, focus_k8, hist_exp)
+    assert uniq_exp and len(compat_exp) == 1
+
+    # Adversary aliases u_prefs[i_hit] to u_prefs[0] (or another index) to recycle receipts across uncovered cells
+    alias_idx = 0 if i_hit != 0 else 1
+    forged_u = [list(u) for u in meta["u_prefixes"]]
+    forged_u[i_hit] = list(forged_u[alias_idx])
+    forged_meta = dict(meta)
+    forged_meta["u_prefixes"] = forged_u
+
+    out_alias = validate_and_commit_phase2_proposal(
+        live_graph=lg_exp,
+        gp0=gp0_exp,
+        cand_gp=gp_k8,
+        proposed_focus=focus_k8,
+        proposed_live_buckets={"N0": compat_exp[0][0], "N0_L": compat_exp[0][1]},
+        factor_cert_meta=forged_meta,
+        capacity_wall_witness=out_8.capacity_wall_witness,
+        evidence_receipt_uids=uids_exp,
+        probe_receipt_map=pmap_exp,
+        live_history=hist_exp,
+        commit_token="rt_p0_alias",
+        proposal_id="rt_p0_alias",
+        max_buckets=8,
+        allow_product_factor=True,
+        allow_mitosis=True,
+    )
+    assert out_alias.status == "Rejected"
+    assert "INVALID_FACTOR_PREFIX_STATE_MAPPING" in out_alias.reason
+    assert lg_exp.gp.node_ids() == ("N0",)
+
+    # Additional Gate C1 checks on full genuine task_base receipts:
+    all_seqs = sorted(probe_db.keys(), key=lambda x: (len(x), x))
+    gp0_ok, lg_ok = _build_initial_product_live_graph(task_base, max_buckets=8)
+    pmap_ok: Dict[str, Tuple[Tuple[str, ...], Tuple[int, ...]]] = {}
+    uids_ok: List[str] = []
+    for idx_s, sq in enumerate(all_seqs):
+        outs_s = probe_db[sq]
+        uid = f"p0_ok_{idx_s}"
+        rec = lg_ok.oracle.issue_receipt(
+            receipt_uid=uid,
+            graph_version=lg_ok.gp.graph_version,
+            tick_idx=lg_ok.snapshot.tick_idx,
+            live_step_seq=lg_ok.snapshot.live_step_seq,
+            direction="probe",
+            task_scope="mix_deliver",
+            source_id="N0",
+            target_id="OUT",
+            request_id=f"ok_{idx_s}",
+            request_payload=(),
+            observed_value=outs_s[-1],
+            delivery_ok=True,
+            actual_cost_ops=1,
+        )
+        lg_ok.record_receipt(rec)
+        pmap_ok[uid] = (sq, outs_s)
+        uids_ok.append(uid)
+    for t in range(14):
+        lg_ok.step_live(ExternalFrameV2(actions={"N0": task_base.live_actions[t]}))
+
+    # 1. Permuted v_prefixes -> REJECTED
+    perm_meta = dict(meta)
+    perm_v = [list(v) for v in meta["v_prefixes"]]
+    perm_v[1], perm_v[2] = perm_v[2], perm_v[1]
+    perm_meta["v_prefixes"] = perm_v
+    out_perm = validate_and_commit_phase2_proposal(
+        live_graph=lg_ok, gp0=gp0_ok, cand_gp=gp_k8,
+        proposed_focus=focus_k8,
+        proposed_live_buckets={"N0": compat_exp[0][0], "N0_L": compat_exp[0][1]},
+        factor_cert_meta=perm_meta, capacity_wall_witness=out_8.capacity_wall_witness,
+        evidence_receipt_uids=uids_ok, probe_receipt_map=pmap_ok, live_history=hist_exp,
+        commit_token="rt_p0_perm", proposal_id="rt_p0_perm", max_buckets=8,
+        allow_product_factor=True, allow_mitosis=True,
+    )
+    assert out_perm.status == "Rejected" and "INVALID_FACTOR_PREFIX_STATE_MAPPING" in out_perm.reason
+
+    # 2. Cross-axis action smuggling inside u_prefixes -> REJECTED
+    smug_meta = dict(meta)
+    smug_u = [list(u) for u in meta["u_prefixes"]]
+    smug_u[1] = smug_u[1] + [aR[0]]
+    smug_meta["u_prefixes"] = smug_u
+    out_smug = validate_and_commit_phase2_proposal(
+        live_graph=lg_ok, gp0=gp0_ok, cand_gp=gp_k8,
+        proposed_focus=focus_k8,
+        proposed_live_buckets={"N0": compat_exp[0][0], "N0_L": compat_exp[0][1]},
+        factor_cert_meta=smug_meta, capacity_wall_witness=out_8.capacity_wall_witness,
+        evidence_receipt_uids=uids_ok, probe_receipt_map=pmap_ok, live_history=hist_exp,
+        commit_token="rt_p0_smug", proposal_id="rt_p0_smug", max_buckets=8,
+        allow_product_factor=True, allow_mitosis=True,
+    )
+    assert out_smug.status == "Rejected" and "INVALID_FACTOR_PREFIX_SCOPE" in out_smug.reason
+
+    # 3. Non-independent split candidate program (aL mutates N0), even on matching probe subset -> REJECTED by Gate C1
+    prog_R_orig = gp_k8.node_program("N0")
+    mut_trans = [
+        TransitionEntry(
+            te.q,
+            te.action,
+            te.cond_tuple,
+            ((te.q_next + 1) % prog_R_orig.num_buckets) if (te.q == 0 and te.action == aL[0]) else te.q_next,
+        )
+        for te in prog_R_orig.transitions
+    ]
+    prog_R_bad = NodeProgram(
+        program_id=prog_R_orig.program_id,
+        version=prog_R_orig.version,
+        num_buckets=prog_R_orig.num_buckets,
+        capacity_limit=prog_R_orig.capacity_limit,
+        init_bucket=prog_R_orig.init_bucket,
+        actions=prog_R_orig.actions,
+        input_ports=prog_R_orig.input_ports,
+        bias=prog_R_orig.bias,
+        weights=prog_R_orig.weights,
+        input_conds=prog_R_orig.input_conds,
+        transitions=tuple(mut_trans),
+        output_fields=prog_R_orig.output_fields,
+    )
+    gp_k8_non_indep = GraphProgramV2(
+        format_version=gp_k8.format_version,
+        graph_version=gp_k8.graph_version,
+        programs=(prog_R_bad, gp_k8.node_program("N0_L")),
+        node_to_program=gp_k8.node_to_program,
+        candidate_relations=gp_k8.candidate_relations,
+        delivery_contracts=gp_k8.delivery_contracts,
+        receivers=gp_k8.receivers,
+    )
+    gp0_ni, lg_ni = _build_initial_product_live_graph(task_base, max_buckets=8)
+    pmap_ni: Dict[str, Tuple[Tuple[str, ...], Tuple[int, ...]]] = {}
+    uids_ni: List[str] = []
+    for idx_s, sq in enumerate(all_seqs):
+        outs_s = probe_db[sq]
+        if _sim_candidate_sequence(gp_k8_non_indep, focus_k8, sq) != outs_s:
+            continue
+        uid = f"p0_ni_{idx_s}"
+        rec = lg_ni.oracle.issue_receipt(
+            receipt_uid=uid,
+            graph_version=lg_ni.gp.graph_version,
+            tick_idx=lg_ni.snapshot.tick_idx,
+            live_step_seq=lg_ni.snapshot.live_step_seq,
+            direction="probe",
+            task_scope="mix_deliver",
+            source_id="N0",
+            target_id="OUT",
+            request_id=f"ni_{idx_s}",
+            request_payload=(),
+            observed_value=outs_s[-1],
+            delivery_ok=True,
+            actual_cost_ops=1,
+        )
+        lg_ni.record_receipt(rec)
+        pmap_ni[uid] = (sq, outs_s)
+        uids_ni.append(uid)
+    out_non_indep = validate_and_commit_phase2_proposal(
+        live_graph=lg_ni, gp0=gp0_ni, cand_gp=gp_k8_non_indep,
+        proposed_focus=focus_k8,
+        proposed_live_buckets={"N0": compat_exp[0][0], "N0_L": compat_exp[0][1]},
+        factor_cert_meta=meta, capacity_wall_witness=out_8.capacity_wall_witness,
+        evidence_receipt_uids=uids_ni, probe_receipt_map=pmap_ni, live_history=hist_exp,
+        commit_token="rt_p0_ni", proposal_id="rt_p0_ni", max_buckets=8,
+        allow_product_factor=True, allow_mitosis=True,
+    )
+    assert out_non_indep.status == "Rejected" and "INVALID_PRODUCT_STRUCTURE" in out_non_indep.reason
+
+    # 4. Positive control: full un-aliased certificates commit cleanly
+    out_good = validate_and_commit_phase2_proposal(
+        live_graph=lg_ok, gp0=gp0_ok, cand_gp=gp_k8,
+        proposed_focus=focus_k8,
+        proposed_live_buckets={"N0": compat_exp[0][0], "N0_L": compat_exp[0][1]},
+        factor_cert_meta=meta, capacity_wall_witness=out_8.capacity_wall_witness,
+        evidence_receipt_uids=uids_ok, probe_receipt_map=pmap_ok, live_history=hist_exp,
+        commit_token="rt_p0_good", proposal_id="rt_p0_good", max_buckets=8,
+        allow_product_factor=True, allow_mitosis=True,
+    )
+    assert out_good.status == "Committed" and lg_ok.gp.node_ids() == ("N0", "N0_L")
+
+
+def test_phase2_handoff_ledger_distinguishes_packet_preservation_from_old_task_accuracy():
+    """Verifies P1 ledger separates packet transport preservation (delivered==1) from pre-commit output truth."""
+    task_5000 = generate_product_mitosis_4x5_task_v2(5000, coupled=False)
+    r5000 = run_isolated_product_mitosis_episode(
+        task_5000,
+        group_name="Factored_Mitosis_K8",
+        max_buckets=8,
+        allow_product_factor=True,
+        allow_mitosis=True,
+        learner_seed=935000,
+        eval_seed=945000,
+    ).deterministic_record
+    assert_no_floats(r5000)
+    assert r5000["exact_match"] == 1
+    assert r5000["in_flight_old_pkt_preserved"] == 1
+    assert r5000["in_flight_old_pkt_delivered"] == 1
+    assert r5000["first_commit_in_flight_pkt_value"] == 0
+    assert r5000["first_commit_prev_true_y"] == 1
+    assert r5000["first_post_commit_old_pipe_task_ok"] == 0
+    assert r5000["first_post_commit_mix_ok"] == 1
+    assert r5000["post_commit_pipe_violations"] == 0
+
+    task_5001 = generate_product_mitosis_4x5_task_v2(5001, coupled=False)
+    r5001 = run_isolated_product_mitosis_episode(
+        task_5001,
+        group_name="Factored_Mitosis_K8",
+        max_buckets=8,
+        allow_product_factor=True,
+        allow_mitosis=True,
+        learner_seed=935001,
+        eval_seed=945001,
+    ).deterministic_record
+    assert_no_floats(r5001)
+    assert r5001["exact_match"] == 1
+    assert r5001["in_flight_old_pkt_preserved"] == 1
+    assert r5001["in_flight_old_pkt_delivered"] == 1
+    assert r5001["first_commit_in_flight_pkt_value"] == 0
+    assert r5001["first_commit_prev_true_y"] == 0
+    assert r5001["first_post_commit_old_pipe_task_ok"] == 1
+    assert r5001["first_post_commit_mix_ok"] == 1
+    assert r5001["post_commit_pipe_violations"] == 0

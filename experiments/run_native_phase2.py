@@ -140,6 +140,7 @@ def _build_product_summary(records: List[Dict[str, Any]], arms: Tuple[Any, ...])
             "false_independence_commits": sum(int(r["false_independence_commit"]) for r in rs),
             "first_commit_tick_med": _median_int([int(r["first_commit_tick"]) for r in rs]),
             "first_post_commit_mix_ok": sum(int(r["first_post_commit_mix_ok"]) for r in rs),
+            "first_post_commit_old_pipe_task_ok": sum(int(r["first_post_commit_old_pipe_task_ok"]) for r in rs),
             "handoff_wait_unknown_sum": sum(int(r["handoff_wait_unknown_count"]) for r in rs),
             "in_flight_old_pkt_delivered": sum(int(r["in_flight_old_pkt_delivered"]) for r in rs),
             "in_flight_old_pkt_preserved": sum(int(r["in_flight_old_pkt_preserved"]) for r in rs),
@@ -281,9 +282,11 @@ def main() -> int:
         print(
             f"{arm:22s} solved={st['solved']:2d}/{st['total']} nodes={st['nodes_med']} "
             f"fact={st['uses_factored_transition']:2d} mit={st['mitosis_triggered']:2d} "
-            f"js_disc={st['joint_states_explored_at_discovery_med']:2d} q_disc={st['queries_at_discovery_med']:3d} q_tot={st['queries_med']:3d} "
+            f"js_disc={st['joint_states_explored_at_discovery_med']:2d} q_disc={st['queries_at_discovery_med']:3d} "
+            f"q_tot={st['queries_med']:3d} sym={st['symbols_med']:4d} "
             f"mix1={st['first_post_commit_mix_ok']:2d} pkt_del={st['in_flight_old_pkt_delivered']:2d} "
-            f"steady_loss={st['post_commit_steady_loss_sum']} B={st['storage_med']}"
+            f"pipe1_ok={st['first_post_commit_old_pipe_task_ok']:2d} "
+            f"steady_loss={st['post_commit_steady_loss_sum']} pipe_viol={st['post_commit_pipe_violations_sum']} B={st['storage_med']}"
         )
 
     print("\n--- Module C: Hidden-Coupling Negative Control ---")
