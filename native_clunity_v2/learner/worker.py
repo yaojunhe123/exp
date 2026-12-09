@@ -512,6 +512,224 @@ def _update_node_n0_weights(gp: GraphProgramV2, bq: int, wq: Tuple[int, ...]) ->
     )
 
 
+def _update_node_n_act_weights(gp: GraphProgramV2, bq: int, wq: Tuple[int, ...]) -> GraphProgramV2:
+    p_act = gp.node_program("N_ACT")
+    new_act = NodeProgram(
+        p_act.program_id,
+        gp.graph_version + 1,
+        p_act.num_buckets,
+        p_act.capacity_limit,
+        0,
+        p_act.actions,
+        p_act.input_ports,
+        (signed_to_bipolar(bq),) + p_act.bias[1:],
+        (tuple(signed_to_bipolar(wv) for wv in wq),) + p_act.weights[1:],
+        p_act.input_conds,
+        p_act.transitions,
+        p_act.output_fields,
+    )
+    new_progs = tuple(new_act if p.program_id == p_act.program_id else p for p in gp.programs)
+    return GraphProgramV2(
+        format_version=2,
+        graph_version=gp.graph_version + 1,
+        programs=new_progs,
+        node_to_program=gp.node_to_program,
+        candidate_relations=gp.candidate_relations,
+        delivery_contracts=gp.delivery_contracts,
+        receivers=gp.receivers,
+        certified_cycles=gp.certified_cycles,
+    )
+
+
+def _run_stress_capability_worker(init: Mapping[str, Any]) -> int:
+    """Interactive equal-net/varying-stress learner: discovers stress necessity via causal probes & proposes `N_ACT -> N0`."""
+    gp = GraphProgramV2.from_json(init["initial_program_json"])
+    snap = LiveSnapshotV2.from_json(init["initial_snapshot_json"])
+    allow_stress_channel = int(init.get("allow_stress_channel", 1)) != 0
+    probes_remaining = int(init.get("max_probes", 32))
+
+    cur_focus: Dict[str, Optional[str]] = snap.focus_map()
+    epoch_rows: List[Tuple[Bipolar, int, str]] = []
+    seen_pts: Set[Tuple[int, int]] = set()
+    committed_once = False
+    grid_probed = False
+    search_ops = 0
+    nonzero_stress_practice = 0
+    unknown_count = 0
+
+    def _has_eq_net_witness(rows: Sequence[Tuple[Bipolar, int, str]]) -> bool:
+        for i in range(len(rows)):
+            x1, y1, _ = rows[i]
+            for j in range(i + 1, len(rows)):
+                x2, y2, _ = rows[j]
+                if x1.net == x2.net and x1.stress != x2.stress and y1 != y2:
+                    return True
+        return False
+
+    def _issue_probe_shift(xb: Bipolar, dc: int) -> None:
+        nonlocal probes_remaining
+        if probes_remaining <= 0:
+            return
+        sys.stdout.write(json.dumps({"cmd": "probe_stress_shift", "delta_c": dc, "x_base": xb.to_json()}) + "\n")
+        sys.stdout.flush()
+        presp = json.loads(sys.stdin.readline())
+        probes_remaining = int(presp.get("probes_remaining", probes_remaining))
+        if presp.get("ok"):
+            xp = Bipolar.from_json(presp["x_in"])
+            yp = int(presp["observed_y"])
+            uid_p = str(presp["receipt_uid"])
+            epoch_rows.append((xp, yp, uid_p))
+            seen_pts.add((xp.pos, xp.neg))
+
+    def _issue_probe_point(xp: Bipolar) -> None:
+        nonlocal probes_remaining
+        if probes_remaining <= 0 or (xp.pos, xp.neg) in seen_pts:
+            return
+        sys.stdout.write(json.dumps({"cmd": "probe_point", "x_in": xp.to_json()}) + "\n")
+        sys.stdout.flush()
+        presp = json.loads(sys.stdin.readline())
+        probes_remaining = int(presp.get("probes_remaining", probes_remaining))
+        if presp.get("ok"):
+            xp_r = Bipolar.from_json(presp["x_in"])
+            yp_r = int(presp["observed_y"])
+            uid_r = str(presp["receipt_uid"])
+            epoch_rows.append((xp_r, yp_r, uid_r))
+            seen_pts.add((xp_r.pos, xp_r.neg))
+
+    anchor_bases = (
+        Bipolar(2, 0),
+        Bipolar(0, 2),
+        Bipolar(1, 0),
+        Bipolar(0, 0),
+    )
+    span_grid = (
+        Bipolar(0, 0), Bipolar(1, 0), Bipolar(0, 1), Bipolar(2, 0), Bipolar(0, 2),
+        Bipolar(2, 2), Bipolar(3, 1), Bipolar(1, 3), Bipolar(3, 3), Bipolar(4, 1),
+        Bipolar(1, 4), Bipolar(4, 2), Bipolar(2, 4), Bipolar(4, 4), Bipolar(5, 2),
+        Bipolar(2, 5), Bipolar(5, 4), Bipolar(4, 5), Bipolar(6, 2), Bipolar(2, 6),
+        Bipolar(6, 5), Bipolar(5, 6),
+    )
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        msg = json.loads(line)
+        if msg.get("cmd") == "done":
+            break
+        if msg.get("cmd") != "live_tick":
+            continue
+
+        x_t = Bipolar.from_json(msg["x_in"])
+        obs_act = int(msg["observed_act"])
+        deliv_ok = int(msg["delivery_ok"]) != 0
+        rcpt_uid = str(msg["receipt_uid"])
+        probes_remaining = int(msg["probes_remaining"])
+
+        if x_t.stress > 0:
+            nonzero_stress_practice += 1
+        epoch_rows.append((x_t, obs_act, rcpt_uid))
+        seen_pts.add((x_t.pos, x_t.neg))
+
+        if committed_once and deliv_ok:
+            sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if allow_stress_channel:
+            if not _has_eq_net_witness(epoch_rows) and probes_remaining > 0:
+                _issue_probe_shift(x_t, 3 if x_t.stress <= 2 else -3)
+                for xb in anchor_bases:
+                    if _has_eq_net_witness(epoch_rows) or probes_remaining <= 0:
+                        break
+                    _issue_probe_point(xb)
+                    if probes_remaining <= 0:
+                        break
+                    _issue_probe_shift(xb, 3)
+
+            if cur_focus.get("N_ACT") is None and not _has_eq_net_witness(epoch_rows):
+                unknown_count += 1
+                sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+                sys.stdout.flush()
+                continue
+
+            if not grid_probed and probes_remaining > 0:
+                grid_probed = True
+                for gp_pt in span_grid:
+                    if probes_remaining <= 0:
+                        break
+                    _issue_probe_point(gp_pt)
+
+            samples_act = [({"in_net": xr.net, "in_stress": xr.stress}, yr) for xr, yr, _ in epoch_rows]
+            bq, wq, _op, th, err_cnt, sops = fit_r1_bucket(
+                samples_act, ("in_net", "in_stress"), allowed_ops=("net_ge",)
+            )
+            search_ops += sops
+            if err_cnt == 0:
+                cand_gp = _update_node_n_act_weights(gp, bq - th, wq)
+                q_claim = ["N_ACT", "equal_net_stress_witness"] if cur_focus.get("N_ACT") is None else None
+                cmsg = {
+                    "candidate_program_json": cand_gp.to_json(),
+                    "cmd": "propose_commit",
+                    "evidence_receipt_uids": [rcpt_uid],
+                    "proposed_principal_focus": {"N0": None, "N_ACT": "N0"},
+                    "qualitative_transition_claim": q_claim,
+                }
+                sys.stdout.write(json.dumps(cmsg, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                cresp = json.loads(sys.stdin.readline())
+                if cresp.get("ok"):
+                    gp = cand_gp
+                    cur_focus["N_ACT"] = "N0"
+                    committed_once = True
+            else:
+                unknown_count += 1
+        else:
+            # ScalarNet baseline: sees ONLY in_net = x.net (w_stress forced to 0, principal stays None)
+            samples_net = [({"in_net": xr.net}, yr) for xr, yr, _ in epoch_rows]
+            bq, wq_net, _op, th, err_cnt, sops = fit_r1_bucket(
+                samples_net, ("in_net",), allowed_ops=("net_ge",)
+            )
+            search_ops += sops
+            if err_cnt == 0:
+                cand_gp = _update_node_n_act_weights(gp, bq - th, (wq_net[0], 0))
+                cmsg = {
+                    "candidate_program_json": cand_gp.to_json(),
+                    "cmd": "propose_commit",
+                    "evidence_receipt_uids": [rcpt_uid],
+                    "proposed_principal_focus": {"N0": None, "N_ACT": None},
+                    "qualitative_transition_claim": None,
+                }
+                sys.stdout.write(json.dumps(cmsg, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                cresp = json.loads(sys.stdin.readline())
+                if cresp.get("ok"):
+                    gp = cand_gp
+                    committed_once = True
+            else:
+                unknown_count += 1
+
+        sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+        sys.stdout.flush()
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "cmd": "submit_stress",
+                "telemetry": {
+                    "nonzero_stress_practice_steps": nonzero_stress_practice,
+                    "reported_search_ops": search_ops,
+                    "unknown_count": unknown_count,
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
 def _predict_stress_and_err_for_x(gp: GraphProgramV2, x_dict: Mapping[str, Any], pr_tgt: Optional[str]) -> Tuple[int, int]:
     prog = gp.node_program("N0")
     z = prog.bias[0]
@@ -798,6 +1016,8 @@ def main() -> int:
 
     if init.get("mode") == "online_drift":
         return _run_online_drift_worker(init)
+    if init.get("mode") == "stress_capability":
+        return _run_stress_capability_worker(init)
 
     pub = init["public_spec"]
     scheduler = str(init["scheduler"])

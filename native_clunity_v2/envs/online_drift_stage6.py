@@ -407,18 +407,31 @@ def validate_and_commit_online_proposal(
         return CommitOutcomeV2("Rejected", "CANDIDATE_EXCEEDED_MAX_BUCKETS", live_graph.gp.graph_version)
 
     uids = tuple(str(u) for u in evidence_receipt_uids)
-    valid_ev_items: List[Tuple[str, Any, Tuple[Bipolar, Mapping[str, Mapping[str, Bipolar]], int]]] = []
+    # 1. Verify every explicitly cited receipt UID is authentic (reject forged/stale UIDs)
     for uid in uids:
         reg = live_graph.registered_receipts.get(uid)
         if (
-            reg is not None
-            and uid in receipt_evidence_map
+            reg is None
+            or uid not in receipt_evidence_map
+            or reg.graph_version != live_graph.gp.graph_version
+            or reg.tick_idx != live_graph.snapshot.tick_idx
+            or reg.live_step_seq != live_graph.snapshot.live_step_seq
+            or not live_graph.oracle.verify_receipt(reg)
+        ):
+            return CommitOutcomeV2("Rejected", f"INVALID_OR_STALE_RECEIPT:{uid}", live_graph.gp.graph_version)
+
+    # 2. Authoritative boundary closure: pull ALL registered receipts at current (version, tick, seq)
+    #    so a proposer can NEVER hide a conflicting receipt by omitting its UID!
+    all_boundary_ev_items: List[Tuple[str, Any, Tuple[Bipolar, Mapping[str, Mapping[str, Bipolar]], int]]] = []
+    for uid, reg in sorted(live_graph.registered_receipts.items()):
+        if (
+            uid in receipt_evidence_map
             and reg.graph_version == live_graph.gp.graph_version
             and reg.tick_idx == live_graph.snapshot.tick_idx
             and reg.live_step_seq == live_graph.snapshot.live_step_seq
             and live_graph.oracle.verify_receipt(reg)
         ):
-            valid_ev_items.append((uid, reg, receipt_evidence_map[uid]))
+            all_boundary_ev_items.append((uid, reg, receipt_evidence_map[uid]))
 
     cur_focus = live_graph.snapshot.focus_map()
     cur_pr = cur_focus.get("N0")
@@ -426,55 +439,57 @@ def validate_and_commit_online_proposal(
     principal_changed = new_pr != cur_pr
     cand_ids = tuple(cr.target_id for cr in gp0.candidate_relations)
 
-    cases_new: List[ContractCaseV2] = []
     if principal_changed:
         if (
             new_pr is None
-            or len(valid_ev_items) < 2
-            or not _has_causal_intervention_witness(new_pr, cand_ids, valid_ev_items)
+            or len(all_boundary_ev_items) < 2
+            or not _has_causal_intervention_witness(new_pr, cand_ids, all_boundary_ev_items)
         ):
             return CommitOutcomeV2("Rejected", "INSUFFICIENT_CAUSAL_PRINCIPAL_EVIDENCE", live_graph.gp.graph_version)
-        cur_bmap = live_graph.snapshot.bucket_map()
-        for idx_u, (_uid, _reg, (x_ev, env_ev, y_ev)) in enumerate(valid_ev_items):
-            ch_inits = [
-                InFlightPacket("ch_old_pipe", "H_OLD", "OUT_OLD", cand_gp.graph_version, 0, (("old_out", 0),))
-            ]
-            if pr_delay == 1:
-                ch_inits.append(
-                    InFlightPacket(
-                        f"ch_{new_pr}_to_N0",
-                        new_pr,
-                        "N0",
-                        cand_gp.graph_version,
-                        0,
-                        (("p_val", env_ev[new_pr]["p_val"]),),
-                    )
-                )
-            cases_new.append(
-                ContractCaseV2(
-                    case_id=f"{proposal_id}_ev_{idx_u}",
-                    init_buckets=(("H_OLD", cur_bmap["H_OLD"]), ("N0", cur_bmap["N0"])),
-                    action_sequence=("STEP",),
-                    receiver_id="OUT_MAIN",
-                    field_name="out",
-                    expected_sequence=(y_ev,),
-                    principal_focus=tuple(sorted(proposed_focus.items())),
-                    external_inputs_seq=((("H_OLD", (("x_ord", x_ev),)), ("N0", (("x_ord", x_ev),))),),
-                    env_readings_seq=(
-                        tuple((eid, (("p_val", fm["p_val"]),)) for eid, fm in sorted(env_ev.items())),
-                    ),
-                    channel_init=tuple(ch_inits),
-                )
-            )
     else:
         if cur_pr is None:
             return CommitOutcomeV2("Rejected", "NO_PRINCIPAL_BOUND_FOR_PATCH", live_graph.gp.graph_version)
+        if not all_boundary_ev_items:
+            return CommitOutcomeV2("Rejected", "MISSING_BOUNDARY_RECEIPTS", live_graph.gp.graph_version)
 
-    new_contracts_t = (
-        (TaskContractV2("new_main_verified", "OUT_MAIN", "out", tuple(cases_new)),)
-        if cases_new
-        else ()
-    )
+    # 3. Unconditionally construct Gate 2 new_contracts over ALL boundary receipts (for both switches AND patches!)
+    cases_new: List[ContractCaseV2] = []
+    cur_bmap = live_graph.snapshot.bucket_map()
+    eff_pr = new_pr
+    for idx_u, (_uid, _reg, (x_ev, env_ev, y_ev)) in enumerate(all_boundary_ev_items):
+        ch_inits = [
+            InFlightPacket("ch_old_pipe", "H_OLD", "OUT_OLD", cand_gp.graph_version, 0, (("old_out", 0),))
+        ]
+        if pr_delay == 1 and eff_pr is not None:
+            ch_inits.append(
+                InFlightPacket(
+                    f"ch_{eff_pr}_to_N0",
+                    eff_pr,
+                    "N0",
+                    cand_gp.graph_version,
+                    0,
+                    (("p_val", env_ev[eff_pr]["p_val"]),),
+                )
+            )
+        cases_new.append(
+            ContractCaseV2(
+                case_id=f"{proposal_id}_ev_{idx_u}",
+                init_buckets=(("H_OLD", cur_bmap["H_OLD"]), ("N0", cur_bmap["N0"])),
+                action_sequence=("STEP",),
+                receiver_id="OUT_MAIN",
+                field_name="out",
+                expected_sequence=(y_ev,),
+                principal_focus=tuple(sorted(proposed_focus.items())),
+                external_inputs_seq=((("H_OLD", (("x_ord", x_ev),)), ("N0", (("x_ord", x_ev),))),),
+                env_readings_seq=(
+                    tuple((eid, (("p_val", fm["p_val"]),)) for eid, fm in sorted(env_ev.items())),
+                ),
+                channel_init=tuple(ch_inits),
+            )
+        )
+
+    new_contracts_t = (TaskContractV2("new_main_verified", "OUT_MAIN", "out", tuple(cases_new)),)
+    auth_uids = tuple(u for u, _, _ in all_boundary_ev_items)
     mig = tuple(
         (nid, tuple((b, b) for b in live_graph.compatible_buckets.get(nid, (live_graph.snapshot.bucket_map()[nid],))))
         for nid in sorted(cand_gp.node_ids())
@@ -491,7 +506,7 @@ def validate_and_commit_online_proposal(
         proposed_principal_focus=tuple(sorted(proposed_focus.items())),
         old_contracts=(old_contract,),
         new_contracts=new_contracts_t,
-        evidence_receipt_uids=uids,
+        evidence_receipt_uids=auth_uids,
         draining_channel_policies=tuple(draining_channel_policies),
         state_migration=mig,
         qualitative_transition_claim=qualitative_transition_claim,

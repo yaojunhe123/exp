@@ -18,6 +18,10 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `run_ref_v1_acceptance.py`
   - `run_ref_v2_acceptance.py`
   - `run_benchmark_suite1.py`
+  - `run_native_phase1.py`
+  - `run_native_phase1_1.py`
+  - `run_native_phase1_2.py`
+  - `run_native_phase1_3.py`
 - `tests/`
   - `test_clunity_ref_v1_acceptance.py` (23 tests)
   - `test_clunity_ref_v2_acceptance.py` (8 tests: Appendix fixture, shared principal, SwitchPrincipal vs RebindDelivery, channel-id drain, mutual cycles, 3-part resume, v1->v2 migration, v2 red-team)
@@ -25,6 +29,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_native_phase1.py` (5 tests)
   - `test_native_phase1_1.py` (4 tests: AST zero-leak & minimal sandbox isolation, 8-stage mechanism invariants, `τ_fwd > 0` & scheduler divergence, `GrowthOnly` vs `Quotient` telemetry contract)
   - `test_native_phase1_2.py` (5 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap, insufficient-evidence `Unknown` + host causal-witness rejection red-team)
+  - `test_native_phase1_3.py` (4 tests: AST zero-leak, Stage 6 omitted-receipt & same-principal-patch Gate 2 red-team, Stage 7 equal-net/varying-stress impossibility vs capability, Stage 7 `Unknown` & omitted-receipt red-team)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -37,6 +42,9 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase1_2_deterministic_metrics.json` (`SHA256=1A395C0BDAEC...`, 20 unseen seeds `2000..2019` × (7 Stage 6 online drift arms + 7 Stage 5B decoupled stress arms) = 280 isolated runs, `FLOATS=0`)
   - `native_phase1_2_runtime_profile.json` (`SHA256=923716997074...`)
   - `native_phase1_2_replay_sample.json` (`SHA256=AFDAEE0C4BD9...`, seeds `2000..2001` live commit logs + counterfactual pair witnesses)
+  - `native_phase1_3_deterministic_metrics.json` (`SHA256=17D13B37EA1D...`, 20 unseen seeds `2000..2019` hardened Stage 6 + 20 unseen seeds `3000..3019` Stage 7 equal-net/varying-stress = 220 runs, `FLOATS=0`)
+  - `native_phase1_3_runtime_profile.json` (`SHA256=B16C08F75653...`)
+  - `native_phase1_3_replay_sample.json` (`SHA256=34FE4068839C...`, Stage 6 `2000..2001` & Stage 7 `3000..3001` replay bundles)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
 - `native_clunity/`
@@ -44,7 +52,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `envs/` — Process-isolated JSON-Lines host (`isolated_host.py`) & randomized generators (`stage_generators.py`) for Stages 1–5 (`stage1_logic_basic`, `stage2a_xor2`, `stage2b_xor3`, `stage3_int_func`, `stage4_history_parity`, `stage5_hidden_mod`), parent-enforced bounds/quotas, zero provenance, and DP-balanced full-prefix post-freeze evaluation.
   - `learner/` — Native Phase 1 learner (`frozen_spec.py`, version-bound `evidence_ledger.py`, pure-integer R1 `r1_local_fit.py`, input-split + causal back-prop chain split + 3-valued tentative `/~` `r2_causal_revision.py`, namespace-stubbed subprocess `worker.py` with 5 schedulers: `Uniform`, `Residual`, `Uncertainty`, `Conflict`, `Stress`) with zero `L*`, `RPNI`, gradient descent, or task-name branching.
 - `native_clunity_v2/`
-  - Phase 1.1 & 1.2 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/isolated_host.py` and `envs/online_drift_stage6.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), online causal drift + paired counterfactual referee (`envs/online_drift_stage6.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,worker}.py`).
+  - Phase 1.1–1.3 over `clunity_ref_v2`: minimal-sandbox hosts (`envs/isolated_host.py`, `envs/online_drift_stage6.py`, and `envs/stress_capability_stage7.py`, staging ONLY `clunity_ref_v2/{types_and_algebra,runtime}.py` and `native_clunity_v2/learner/` into an isolated `-I -B` subprocess with zero `REPO_ROOT` or `commit_engine` exposure), 8-stage generators + `generate_stage5b_decoupled_v2` (`envs/stage_generators_v2.py`), online causal drift with authoritative full-boundary Gate 2 closure (`envs/online_drift_stage6.py`), equal-net/varying-stress capability benchmark (`envs/stress_capability_stage7.py`), and pure-integer v2 learner (`learner/{frozen_spec,evidence_ledger,r1_local_fit,r2_causal_revision,worker}.py`).
 
 ## Reproduce
 
@@ -59,11 +67,12 @@ python -B experiments/run_benchmark_suite1.py
 python -B experiments/run_native_phase1.py --seeds 20 --workers 16
 python -B experiments/run_native_phase1_1.py --seed-offset 1000 --seeds 20 --workers 16
 python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --workers 16
+python -B experiments/run_native_phase1_3.py --seed-offset-s6 2000 --seed-offset-s7 3000 --seeds 20 --workers 16
 ```
 
 ### Verified Artifacts
 
-- `tests`: `50 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 tests)
+- `tests`: `54 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 + `4` Native Phase 1.3 tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -75,6 +84,18 @@ python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --wor
 - `results/native_phase1_2_deterministic_metrics.json` SHA-256 (unseen seeds `2000..2019`, 140 Stage 6 online drift runs + 140 Stage 5B decoupled stress runs): `1A395C0BDAECFFFBAC2D88BFA2722DAEA88F1FCBF13A44F855A6461D11FE04F9` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `267A1B337945F2B0484AF169815A6C4B5881AAA252C1F3DB610AA23E5B6306F0`)
 - `results/native_phase1_2_runtime_profile.json` SHA-256: `92371699707455E21A5448E8155AA6C9DC17D25BEFC6B87125415048BE847155` (`FLOATS=0`)
 - `results/native_phase1_2_replay_sample.json` SHA-256: `AFDAEE0C4BD9757236641ABE339E0D7F76C3CBC394BF40A93458B0C2B0E76BF2` (`FLOATS=0`)
+- `results/native_phase1_3_deterministic_metrics.json` SHA-256 (unseen Stage 6 `2000..2019` + Stage 7 `3000..3019`, 220 runs): `17D13B37EA1D9C10F7A3AAAEC379711A4AA159892B7A0A00A72BA02A30373DB3` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `A3E26E81853E12BEEA6D5A2B5B80295789AF2D39A3739023BE51E11D24528B00`)
+- `results/native_phase1_3_runtime_profile.json` SHA-256: `B16C08F7565370586BA647A8DB2A35E524A7F15910F6B48CBDC02C726E6833D0` (`FLOATS=0`)
+- `results/native_phase1_3_replay_sample.json` SHA-256: `34FE4068839C00FBBDD965767D11476B1014955F6C057FDA8B2EAA846945F3C6` (`FLOATS=0`)
+
+### Native Phase 1.3 Honest 20-Unseen-Seed Summary (220 runs, `ABNORMAL_FAILURES=0`)
+
+- **Hardened Stage 6 Authoritative Gate (`seed-offset 2000..2019`, 140 runs)**:
+  - Host gate (`validate_and_commit_online_proposal`) now pulls **ALL registered current-boundary receipts** unconditionally so omitting a conflicting receipt is impossible, and runs Gate 2 `new_contracts` on both switches and same-principal patches (`FixedPrincipal_Refit_*`: `0/20`, `155` commits / `208` rejections, `post_C_cf = 0‰`; all 5 `Switch_*` arms: **`20/20`**, `40` commits / `0` rejections, `post_C_cf = 1000‰`, `post_steady_loss = 0`).
+- **Stage 7 Equal-Net Varying-Stress Capability (`seed-offset 3000..3019`, 80 runs, Mode 1 `stress_threshold` + Mode 2 `stress_net_joint`)**:
+  - Immutable old task (`OUT_OLD` via `delay=1` pipe `ch_old_pipe: N0 -> OUT_OLD`, delivering `x.net`) preserves `0` violations across all 4 arms (`grid_old = 1000‰`, `in_flight_old_pkt_preserved = 20/20`).
+  - **`ScalarNet_Baseline_K1` & `ScalarNet_Baseline_K16`** score **`0/20`**: `eq_net_cf = 0‰` (`0/200` equal-net/varying-stress pairs, `500‰` step acc), `grid_act = 603‰`, `stress_channel_active = 0/20`, `steady_act_loss = 268`, `unk = 268`.
+  - **`Bipolar_Stress_K1` & `Bipolar_Stress_K16`** score **`20/20`** (`10/10` `stress_threshold` + `10/10` `stress_net_joint`): `stress_channel_active = 20/20`, `eq_net_cf = 1000‰` (`200/200` pairs, `1000‰` steps), `fix_stress_cf = 1000‰` on `stress_net_joint` (`100/100`; `0` varying-net flips exist in `stress_threshold`), **`grid_act = 1000‰` (`980/980`)**, **`grid_old = 1000‰` (`980/980`)**, **`post_final_steady_loss = 0`**, median probes **`22`** (`com = 22`: 20 initial stress activations + 2 boundary refinements). Note: `1` bucket (`Bipolar_Stress_K1`, `4316 B`) already solves `20/20` identically to `K16` (`5305 B`) because the stress readout is internal to `N0 -> N_ACT`.
 
 ### Native Phase 1.2 Honest 20-Unseen-Seed Summary (`seed-offset 2000..2019`, 280 runs, `ABNORMAL_FAILURES=0`)
 
