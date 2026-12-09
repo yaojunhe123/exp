@@ -24,7 +24,7 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `test_benchmark_suite1_zero_cheat.py` (5 tests)
   - `test_native_phase1.py` (5 tests)
   - `test_native_phase1_1.py` (4 tests: AST zero-leak & minimal sandbox isolation, 8-stage mechanism invariants, `τ_fwd > 0` & scheduler divergence, `GrowthOnly` vs `Quotient` telemetry contract)
-  - `test_native_phase1_2.py` (4 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap)
+  - `test_native_phase1_2.py` (5 tests: AST zero-leak & stage-name absence, per-tick stress counting, Stage 6 online `B -> C` drift impossibility + decoy + live `check_and_commit` + `H_OLD` packet preservation + `delay=1` drain, Stage 5B decoupled identical-prefix inputs & `max_symbols` cap, insufficient-evidence `Unknown` + host causal-witness rejection red-team)
 - `results/`
   - `ref_v1_acceptance_report.json` (`SHA256=78284A63BD8C...`)
   - `ref_v2_acceptance_report.json` (`SHA256=9D51F9EF684E...`)
@@ -34,8 +34,8 @@ Deterministic, zero-float pure-integer reference implementation of the CLUnity 5
   - `native_phase1_1_deterministic_metrics.json` (`SHA256=D464BA1362FE...`, 20 unseen seeds `1000..1019` × 8 stages × 11 arms = 1,760 isolated runs, `FLOATS=0`)
   - `native_phase1_1_runtime_profile.json` (`SHA256=A64F2E3F0745...`)
   - `native_phase1_1_replay_sample.json` (`SHA256=B9BAC314B8B9...`, seed `1000` practice transcripts + final compiled programs)
-  - `native_phase1_2_deterministic_metrics.json` (`SHA256=5B6DD89FF120...`, 20 unseen seeds `2000..2019` × (7 Stage 6 online drift arms + 7 Stage 5B decoupled stress arms) = 280 isolated runs, `FLOATS=0`)
-  - `native_phase1_2_runtime_profile.json` (`SHA256=6A4294B8EACA...`)
+  - `native_phase1_2_deterministic_metrics.json` (`SHA256=1A395C0BDAEC...`, 20 unseen seeds `2000..2019` × (7 Stage 6 online drift arms + 7 Stage 5B decoupled stress arms) = 280 isolated runs, `FLOATS=0`)
+  - `native_phase1_2_runtime_profile.json` (`SHA256=923716997074...`)
   - `native_phase1_2_replay_sample.json` (`SHA256=AFDAEE0C4BD9...`, seeds `2000..2001` live commit logs + counterfactual pair witnesses)
 - `clunity_ref_v2/`
   - Core v2 implementation separating **principal relation (`A -> B` in `LiveSnapshotV2`)** from **actual data transport (`B ~> A` producer ~> consumer with stable `channel_id`)**: `types_and_algebra.py`, `runtime.py`, `compiler.py` (including `migrate_v1_to_v2`), `reviser.py` (pure-int `ΔL/c` selector & minimax probe), `commit_engine.py` (4-gate check/commit, old-principal packet drain isolation, 3-part export/resume).
@@ -63,7 +63,7 @@ python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --wor
 
 ### Verified Artifacts
 
-- `tests`: `49 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `4` Native Phase 1.2 tests)
+- `tests`: `50 passed` (`23` v1 acceptance + `8` v2 spec/migration/red-team + `5` Suite 1 zero-cheat + `5` Native Phase 1 + `4` Native Phase 1.1 + `5` Native Phase 1.2 tests)
 - `results/ref_v1_acceptance_report.json` SHA-256: `78284A63BD8CDE9F9FD12D81CE6D9A53511D870CD0C4AFAFEBD013D7376D1F0E` (`FLOATS=0`)
 - `results/ref_v2_acceptance_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `9D51F9EF684E2085289B1B7BA6BEE7CF894BFF73757C63D7166731508CFAF664` (`FLOATS=0`)
 - `results/benchmark_suite1_report.json` SHA-256 (`PYTHONHASHSEED=0` == `42`): `E109DE909CE47F322CEF8FCB372BDD8CAA1CD1CA90E8E1AEB7B12F26E270DD43` (`FLOATS=0`)
@@ -72,16 +72,17 @@ python -B experiments/run_native_phase1_2.py --seed-offset 2000 --seeds 20 --wor
 - `results/native_phase1_1_deterministic_metrics.json` SHA-256 (unseen seeds `1000..1019` × 8 stages × 11 arms = 1,760 runs): `D464BA1362FE7EF0FE40989413056E4CA17313BD49F4C73FDBDB5304FF88C823` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `C482615701C88C6A8698111B763A82A126553405B1E8EB90A330BA58D4CB5FD1`)
 - `results/native_phase1_1_runtime_profile.json` SHA-256: `A64F2E3F0745798F3AA1557E9A58B6F4E2B5AC24AF5F463C839F30BD1057B91B` (`FLOATS=0`)
 - `results/native_phase1_1_replay_sample.json` SHA-256: `B9BAC314B8B9EF0783C3C2018E889774BA400C9A0249588BC4C0CFF8A2B87C27` (`FLOATS=0`)
-- `results/native_phase1_2_deterministic_metrics.json` SHA-256 (unseen seeds `2000..2019`, 140 Stage 6 online drift runs + 140 Stage 5B decoupled stress runs): `5B6DD89FF120279A1B6AFF083A5D164782A8D5B113401532C381CB5AE4F9BAFC` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `4621F659A0248ED317530752C6B62B209AFD3C2EC42B149780A1271D1A53135E`)
-- `results/native_phase1_2_runtime_profile.json` SHA-256: `6A4294B8EACA3FA9184ECB46300F0414E868070DB91C108121E5BDACEE6A58D5` (`FLOATS=0`)
+- `results/native_phase1_2_deterministic_metrics.json` SHA-256 (unseen seeds `2000..2019`, 140 Stage 6 online drift runs + 140 Stage 5B decoupled stress runs): `1A395C0BDAECFFFBAC2D88BFA2722DAEA88F1FCBF13A44F855A6461D11FE04F9` (`FLOATS=0`; 3-seed `PYTHONHASHSEED=0` == `42` verified `267A1B337945F2B0484AF169815A6C4B5881AAA252C1F3DB610AA23E5B6306F0`)
+- `results/native_phase1_2_runtime_profile.json` SHA-256: `92371699707455E21A5448E8155AA6C9DC17D25BEFC6B87125415048BE847155` (`FLOATS=0`)
 - `results/native_phase1_2_replay_sample.json` SHA-256: `AFDAEE0C4BD9757236641ABE339E0D7F76C3CBC394BF40A93458B0C2B0E76BF2` (`FLOATS=0`)
 
 ### Native Phase 1.2 Honest 20-Unseen-Seed Summary (`seed-offset 2000..2019`, 280 runs, `ABNORMAL_FAILURES=0`)
 
 - **Stage 6 Online Causal Principal Drift (`B → C`, passive-collinear decoy `D`, immutable `H_OLD` pipe, real `check_and_commit`)**:
+  - **Commit Soundness Gate (`Unknown` + Causal Intervention Witness)**: Both the learner (`worker.py`) and the independent host validator (`validate_and_commit_online_proposal` in `online_drift_stage6.py`) reject principal switches lacking causal intervention evidence (`y1 != y2` under same-`x_ord`, single-target perturbation) and unconditionally verify Gate 2 `new_contracts` on all matching receipts (verified on `seed=2001, max_probes=1` + 6 red-team attack vectors).
   - Before hidden drift `t_drift`, all 7 arms isolate `B` (`pre_principal_exact = 20/20`) and reject `D` (`pre_D_cf = 1000‰`).
   - After drift, **`FixedPrincipal_Refit_K1` and `FixedPrincipal_Refit_K16` score `0/20`**: `post_principal_exact = 0/20`, counterfactual pairs varying only `C` are **`0/200` (`0‰` pair acc, `171‰` step acc)**, `post_D_cf = 0‰`, `post_all_indep = 162‰`, `first_post_commit_main_effective_ok = 0/20`, `post_steady_loss = 306`, while `H_OLD` stays unbroken (`old_task_violations = 0`).
-  - All 5 switchable arms (**`Switch_Uniform_K1`, `Switch_Residual_K16`, `Switch_Uncertainty_K16`, `Switch_Conflict_K16`, `Switch_Stress_K16`**) score **`20/20`**: `post_principal_exact = 20/20`, `post_C_cf = 1000‰` (`200/200` pairs, `1000‰` steps), `post_D_cf = 1000‰`, `post_all_indep = 1000‰`, median drift-to-commit **`1` tick**, `drift_repair_loss = 20` (`1` unavoidable mismatch tick per seed at `t_drift`), **`post_steady_loss = 0`**, **`old_task_violations = 0`**, **`first_post_commit_old_ok = 20/20`**, **`first_post_commit_main_effective_ok = 20/20`**, **`in_flight_old_pkt_preserved = 20/20`**, and **`in_flight_old_principal_drained = 5/5`** across all `delay=1` seeds. Total probes across 20 seeds: `Switch_Residual`/`Uncertainty` `153`, `Switch_Uniform` `166`, `Switch_Conflict` `174`, `Switch_Stress` `176` (all `host_nonzero_stress_permille = 987‰`).
+  - All 5 switchable arms (**`Switch_Uniform_K1`, `Switch_Residual_K16`, `Switch_Uncertainty_K16`, `Switch_Conflict_K16`, `Switch_Stress_K16`**) score **`20/20`** (`40` live commits, `0` rejections, `0` `Unknown` abstentions under `max_probes=36`): `post_principal_exact = 20/20`, `post_C_cf = 1000‰` (`200/200` pairs, `1000‰` steps), `post_D_cf = 1000‰`, `post_all_indep = 1000‰`, median drift-to-commit **`1` tick**, `drift_repair_loss = 20` (`1` unavoidable mismatch tick per seed at `t_drift`), **`post_steady_loss = 0`**, **`old_task_violations = 0`**, **`first_post_commit_old_ok = 20/20`**, **`first_post_commit_main_effective_ok = 20/20`**, **`in_flight_old_pkt_preserved = 20/20`**, and **`in_flight_old_principal_drained = 5/5`** across all `delay=1` seeds. Total probes across 20 seeds: `Switch_Residual`/`Uncertainty` `153`, `Switch_Uniform` `166`, `Switch_Conflict` `174`, `Switch_Stress` `176` (all `host_nonzero_stress_permille = 987‰`).
 - **Stage 5B Decoupled Stress Ranking vs Active `StressProbe` (matched `max_symbols = 140`, identical inputs per prefix)**:
   - `A0_K1` scores `0/20` (`447‰` final / `521‰` prefix, `sym_med=139`, `q_med=23`).
   - All 5 pure-ranking schedulers (`UniformRank`, `ResidualRank`, `UncertaintyRank`, `ConflictRank`, `StressRank`) AND `B_StressProbe_K16` tie at **`20/20` (`1000‰` final & prefix)** at `sym_med=139 (max<=140)`. Pure ranking alone did not surpass `UniformRank` in solve rate at `140` symbols, while structural revision churn decreased progressively: `UniformRank`/`UncertaintyRank` (`64` splits / `16` merges) → `ResidualRank`/`ConflictRank` (`53` / `7`) → `StressRank` (`49` / `6`) → active `StressProbe` (`31` / `0`, `2,627` stress practice steps, `q_med=30` vs `26`).

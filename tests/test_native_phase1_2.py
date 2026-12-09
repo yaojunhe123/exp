@@ -13,7 +13,10 @@ from native_clunity_v2.envs import (
     generate_stage_task_v2,
     run_isolated_online_drift_episode,
     run_isolated_phase1_1_learner,
+    validate_and_commit_online_proposal,
 )
+from native_clunity_v2.envs.online_drift_stage6 import _apply_deterministic_perturbation, _build_initial_online_live_graph
+from native_clunity_v2.learner.worker import _update_node_n0_weights
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -155,3 +158,165 @@ def test_phase1_2_stage5b_identical_prefix_inputs_and_symbol_budget():
                 if pref in prefix_inputs_by_rank and prefix_inputs_by_rank[pref] != in_seq:
                     probe_inputs_diff_count += 1
     assert probe_inputs_diff_count >= 1
+
+
+def test_phase1_2_stage6_insufficient_evidence_returns_unknown_and_rejects_forced_commit():
+    """GPT audit regression (seed=2001, max_probes=1): learner returns Unknown and host rejects unverified commits."""
+    # 1. Honest learner under 1-probe budget MUST abstain (Unknown), never commit unverified E0
+    task = generate_online_drift_task_v2(2001, max_probes=1)
+    assert task.true_pre_principal != "E0"
+    for gname, sched, mb in (("Switch_Uniform_K1", "Uniform", 1), ("Switch_Stress_K16", "Stress", 16)):
+        res = run_isolated_online_drift_episode(
+            task,
+            group_name=gname,
+            scheduler=sched,
+            init_buckets=mb,
+            max_buckets=mb,
+            allow_post_init_principal_switch=True,
+            learner_seed=710001 + 2001 * 37,
+            eval_seed=720001 + 2001 * 41,
+        )
+        rec = res.deterministic_record
+        assert_no_floats(rec)
+        assert rec["live_commits_committed"] == 0, f"Committed under insufficient 1-probe budget in {gname}"
+        assert rec["chosen_pre_principal"] is None
+        assert rec["chosen_post_principal"] is None
+        assert rec["learner_unknown_count"] >= 1
+        assert rec["old_task_violations"] == 0
+        assert rec["host_probes_used"] <= 1
+
+    # 2. Adversarial proposer red-team against host validation gate on seed=2001
+    gp0, lg, old_c = _build_initial_online_live_graph(task, init_buckets=1, max_buckets=1)
+    x0 = task.x_ord_stream[0]
+    env0 = task.env_stream[0]
+    lg.step_live(ExternalFrameV2({"H_OLD": "STEP", "N0": "STEP"}, {"H_OLD": {"x_ord": x0}, "N0": {"x_ord": x0}}, env0))
+    y_live0 = task.fn_pre(x0, env0[task.true_pre_principal]["p_val"])
+    rcpt_live = lg.oracle.issue_receipt(
+        receipt_uid="live_t0",
+        graph_version=lg.gp.graph_version,
+        tick_idx=lg.snapshot.tick_idx,
+        live_step_seq=lg.snapshot.live_step_seq,
+        direction="delivery",
+        task_scope="main",
+        source_id="N0",
+        target_id="OUT_MAIN",
+        request_id="t0",
+        request_payload=(),
+        observed_value=y_live0,
+        delivery_ok=False,
+        actual_cost_ops=1,
+    )
+    lg.record_receipt(rcpt_live)
+
+    # Probe wrong source E0 (1 probe used): target y unchanged (non-causal)
+    env_p0 = {k: dict(v) for k, v in env0.items()}
+    env_p0["E0"] = {"p_val": _apply_deterministic_perturbation(env_p0["E0"]["p_val"], [2, 0])}
+    y_p0 = task.fn_pre(x0, env_p0[task.true_pre_principal]["p_val"])
+    assert y_p0 == y_live0
+    rcpt_p0 = lg.oracle.issue_receipt(
+        receipt_uid="probe_e0",
+        graph_version=lg.gp.graph_version,
+        tick_idx=lg.snapshot.tick_idx,
+        live_step_seq=lg.snapshot.live_step_seq,
+        direction="probe",
+        task_scope="main",
+        source_id="N0",
+        target_id="E0",
+        request_id="pe0",
+        request_payload=(),
+        observed_value=y_p0,
+        delivery_ok=True,
+        actual_cost_ops=1,
+    )
+    lg.record_receipt(rcpt_p0)
+
+    ev_map = {
+        "live_t0": (x0, {k: dict(v) for k, v in env0.items()}, y_live0),
+        "probe_e0": (x0, env_p0, y_p0),
+    }
+    cand_const = _update_node_n0_weights(gp0, y_live0, (0, 0))
+
+    # Case A: Proposer forces commit to wrong E0 fitting both points constantly -> REJECTED!
+    out_a = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=cand_const,
+        proposed_focus={"H_OLD": None, "N0": "E0"},
+        evidence_receipt_uids=("live_t0", "probe_e0"), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_a", proposal_id="adv_a", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_a.status == "Rejected" and out_a.reason == "INSUFFICIENT_CAUSAL_PRINCIPAL_EVIDENCE"
+
+    # Case B: Proposer supplies empty evidence -> REJECTED!
+    out_b = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=cand_const,
+        proposed_focus={"H_OLD": None, "N0": "E0"},
+        evidence_receipt_uids=(), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_b", proposal_id="adv_b", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_b.status == "Rejected" and out_b.reason == "INSUFFICIENT_CAUSAL_PRINCIPAL_EVIDENCE"
+
+    # Case C: Proposer guesses true principal WITHOUT a causal probe receipt -> REJECTED!
+    cand_true = _update_node_n0_weights(gp0, task.b_pre, (task.w_ord_pre, task.w_pr_pre))
+    out_c = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=cand_true,
+        proposed_focus={"H_OLD": None, "N0": task.true_pre_principal},
+        evidence_receipt_uids=("live_t0", "probe_e0"), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_c", proposal_id="adv_c", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_c.status == "Rejected" and out_c.reason == "INSUFFICIENT_CAUSAL_PRINCIPAL_EVIDENCE"
+
+    # Case D: Proposer patches uninitialized node (N0 -> None) -> REJECTED!
+    out_d = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=cand_const,
+        proposed_focus={"H_OLD": None, "N0": None},
+        evidence_receipt_uids=("live_t0",), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_d", proposal_id="adv_d", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_d.status == "Rejected" and out_d.reason == "NO_PRINCIPAL_BOUND_FOR_PATCH"
+
+    # Case E: Real causal probe on true_pre, but WRONG weights -> unconditionally builds Gate 2 -> GATE2_NEW_TASK_FAILED!
+    t_pr = task.true_pre_principal
+    env_pt = {k: dict(v) for k, v in env0.items()}
+    env_pt[t_pr] = {"p_val": _apply_deterministic_perturbation(env_pt[t_pr]["p_val"], [2, 0])}
+    y_pt = task.fn_pre(x0, env_pt[t_pr]["p_val"])
+    assert y_pt != y_live0
+    rcpt_pt = lg.oracle.issue_receipt(
+        receipt_uid="probe_true",
+        graph_version=lg.gp.graph_version,
+        tick_idx=lg.snapshot.tick_idx,
+        live_step_seq=lg.snapshot.live_step_seq,
+        direction="probe",
+        task_scope="main",
+        source_id="N0",
+        target_id=t_pr,
+        request_id="ptrue",
+        request_payload=(),
+        observed_value=y_pt,
+        delivery_ok=True,
+        actual_cost_ops=1,
+    )
+    lg.record_receipt(rcpt_pt)
+    ev_map["probe_true"] = (x0, env_pt, y_pt)
+
+    out_e = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=_update_node_n0_weights(gp0, 0, (0, 0)),
+        proposed_focus={"H_OLD": None, "N0": t_pr},
+        evidence_receipt_uids=("live_t0", "probe_true"), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_e", proposal_id="adv_e", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_e.status == "Rejected" and "GATE2_NEW_TASK_FAILED" in out_e.reason
+
+    # Case F: Same causal receipts + exact verified parameters -> COMMITTED!
+    out_f = validate_and_commit_online_proposal(
+        live_graph=lg, gp0=gp0, old_contract=old_c, cand_gp=cand_true,
+        proposed_focus={"H_OLD": None, "N0": t_pr},
+        evidence_receipt_uids=("live_t0", "probe_true"), receipt_evidence_map=ev_map,
+        qualitative_transition_claim=None, draining_channel_policies=(),
+        commit_token="adv_f", proposal_id="adv_f", max_buckets=1, pr_delay=task.pr_delay,
+    )
+    assert out_f.status == "Committed"
+    assert lg.snapshot.focus_map()["N0"] == t_pr

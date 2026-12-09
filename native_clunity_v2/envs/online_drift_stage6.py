@@ -17,6 +17,7 @@ from clunity_ref_v2 import (
     BIPOLAR_ZERO,
     Bipolar,
     CandidateRelation,
+    CommitOutcomeV2,
     ContractCaseV2,
     DeliveryContract,
     ExternalFrameV2,
@@ -105,7 +106,7 @@ class OnlinePrincipalDriftTask:
         }
 
 
-def generate_online_drift_task_v2(seed: int) -> OnlinePrincipalDriftTask:
+def generate_online_drift_task_v2(seed: int, *, max_probes: int = 36) -> OnlinePrincipalDriftTask:
     """Generates a deterministic online causal drift episode `B -> C` with passive-collinear decoy `D`."""
     rng = ((seed + 1) * 900049 + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
 
@@ -126,7 +127,7 @@ def generate_online_drift_task_v2(seed: int) -> OnlinePrincipalDriftTask:
     pr_delay = 1 if (seed % 4 == 0) else 0
     t_drift = (14, 16, 18, 20)[rand_int(4)]
     total_ticks = 36
-    max_probes = 36
+    max_probes_eff = max(0, int(max_probes))
 
     b_pre = (-2, -1, 0, 1, 2)[rand_int(5)]
     w_ord_pre = (-2, -1, 1, 2)[rand_int(4)]
@@ -207,7 +208,7 @@ def generate_online_drift_task_v2(seed: int) -> OnlinePrincipalDriftTask:
         stage_id="stage6_online_principal_drift",
         seed=seed,
         total_ticks=total_ticks,
-        max_probes=max_probes,
+        max_probes=max_probes_eff,
         pr_delay=pr_delay,
         candidate_relations=cand_rels,
         registered_env_receivers=reg_recs,
@@ -347,6 +348,155 @@ def _apply_deterministic_perturbation(base_b: Bipolar, delta: Sequence[int]) -> 
         if (p2 - n2) == base_b.net:
             n2 = max(0, min(6, base_b.neg - 2)) if base_b.neg >= 2 else min(6, base_b.neg + 2)
     return Bipolar(p2, n2)
+
+
+def _has_causal_intervention_witness(
+    new_pr: str,
+    cand_ids: Sequence[str],
+    valid_ev_items: Sequence[Tuple[str, Any, Tuple[Bipolar, Mapping[str, Mapping[str, Bipolar]], int]]],
+) -> bool:
+    """Public-receipt check: requires two receipts matching x_ord & non-target sources where perturbing `new_pr` changes y."""
+    for i in range(len(valid_ev_items)):
+        _u1, reg1, (x1, env1, y1) = valid_ev_items[i]
+        for j in range(i + 1, len(valid_ev_items)):
+            _u2, reg2, (x2, env2, y2) = valid_ev_items[j]
+            if not (
+                (reg1.direction == "probe" and reg1.target_id == new_pr)
+                or (reg2.direction == "probe" and reg2.target_id == new_pr)
+            ):
+                continue
+            if x1 != x2:
+                continue
+            if any(env1[eid]["p_val"] != env2[eid]["p_val"] for eid in cand_ids if eid != new_pr):
+                continue
+            if env1[new_pr]["p_val"].net == env2[new_pr]["p_val"].net:
+                continue
+            if y1 != y2:
+                return True
+    return False
+
+
+def validate_and_commit_online_proposal(
+    *,
+    live_graph: LiveGraphV2,
+    gp0: GraphProgramV2,
+    old_contract: TaskContractV2,
+    cand_gp: GraphProgramV2,
+    proposed_focus: Mapping[str, Optional[str]],
+    evidence_receipt_uids: Sequence[str],
+    receipt_evidence_map: Mapping[str, Tuple[Bipolar, Mapping[str, Mapping[str, Bipolar]], int]],
+    qualitative_transition_claim: Optional[Tuple[str, str]],
+    draining_channel_policies: Sequence[Tuple[str, str]],
+    commit_token: str,
+    proposal_id: str,
+    max_buckets: int,
+    pr_delay: int,
+    commit_ledger: Optional[MutableResourceLedgerV2] = None,
+) -> CommitOutcomeV2:
+    """Host-enforced online proposal validator: ignores any proposer flags, verifies causal witness + Gate 1..4."""
+    if cand_gp.node_program("H_OLD").semantic_digest() != gp0.node_program("H_OLD").semantic_digest():
+        return CommitOutcomeV2("Rejected", "CANDIDATE_MODIFIED_H_OLD", live_graph.gp.graph_version)
+    if (
+        sorted(cand_gp.candidate_relations, key=lambda c: c.channel_id)
+        != sorted(gp0.candidate_relations, key=lambda c: c.channel_id)
+        or sorted(cand_gp.delivery_contracts, key=lambda d: d.channel_id)
+        != sorted(gp0.delivery_contracts, key=lambda d: d.channel_id)
+    ):
+        return CommitOutcomeV2("Rejected", "CANDIDATE_MODIFIED_GRAPH_CONTRACTS", live_graph.gp.graph_version)
+    if cand_gp.node_program("N0").num_buckets > max_buckets:
+        return CommitOutcomeV2("Rejected", "CANDIDATE_EXCEEDED_MAX_BUCKETS", live_graph.gp.graph_version)
+
+    uids = tuple(str(u) for u in evidence_receipt_uids)
+    valid_ev_items: List[Tuple[str, Any, Tuple[Bipolar, Mapping[str, Mapping[str, Bipolar]], int]]] = []
+    for uid in uids:
+        reg = live_graph.registered_receipts.get(uid)
+        if (
+            reg is not None
+            and uid in receipt_evidence_map
+            and reg.graph_version == live_graph.gp.graph_version
+            and reg.tick_idx == live_graph.snapshot.tick_idx
+            and reg.live_step_seq == live_graph.snapshot.live_step_seq
+            and live_graph.oracle.verify_receipt(reg)
+        ):
+            valid_ev_items.append((uid, reg, receipt_evidence_map[uid]))
+
+    cur_focus = live_graph.snapshot.focus_map()
+    cur_pr = cur_focus.get("N0")
+    new_pr = proposed_focus.get("N0")
+    principal_changed = new_pr != cur_pr
+    cand_ids = tuple(cr.target_id for cr in gp0.candidate_relations)
+
+    cases_new: List[ContractCaseV2] = []
+    if principal_changed:
+        if (
+            new_pr is None
+            or len(valid_ev_items) < 2
+            or not _has_causal_intervention_witness(new_pr, cand_ids, valid_ev_items)
+        ):
+            return CommitOutcomeV2("Rejected", "INSUFFICIENT_CAUSAL_PRINCIPAL_EVIDENCE", live_graph.gp.graph_version)
+        cur_bmap = live_graph.snapshot.bucket_map()
+        for idx_u, (_uid, _reg, (x_ev, env_ev, y_ev)) in enumerate(valid_ev_items):
+            ch_inits = [
+                InFlightPacket("ch_old_pipe", "H_OLD", "OUT_OLD", cand_gp.graph_version, 0, (("old_out", 0),))
+            ]
+            if pr_delay == 1:
+                ch_inits.append(
+                    InFlightPacket(
+                        f"ch_{new_pr}_to_N0",
+                        new_pr,
+                        "N0",
+                        cand_gp.graph_version,
+                        0,
+                        (("p_val", env_ev[new_pr]["p_val"]),),
+                    )
+                )
+            cases_new.append(
+                ContractCaseV2(
+                    case_id=f"{proposal_id}_ev_{idx_u}",
+                    init_buckets=(("H_OLD", cur_bmap["H_OLD"]), ("N0", cur_bmap["N0"])),
+                    action_sequence=("STEP",),
+                    receiver_id="OUT_MAIN",
+                    field_name="out",
+                    expected_sequence=(y_ev,),
+                    principal_focus=tuple(sorted(proposed_focus.items())),
+                    external_inputs_seq=((("H_OLD", (("x_ord", x_ev),)), ("N0", (("x_ord", x_ev),))),),
+                    env_readings_seq=(
+                        tuple((eid, (("p_val", fm["p_val"]),)) for eid, fm in sorted(env_ev.items())),
+                    ),
+                    channel_init=tuple(ch_inits),
+                )
+            )
+    else:
+        if cur_pr is None:
+            return CommitOutcomeV2("Rejected", "NO_PRINCIPAL_BOUND_FOR_PATCH", live_graph.gp.graph_version)
+
+    new_contracts_t = (
+        (TaskContractV2("new_main_verified", "OUT_MAIN", "out", tuple(cases_new)),)
+        if cases_new
+        else ()
+    )
+    mig = tuple(
+        (nid, tuple((b, b) for b in live_graph.compatible_buckets.get(nid, (live_graph.snapshot.bucket_map()[nid],))))
+        for nid in sorted(cand_gp.node_ids())
+    )
+    batch = ProposalBatchV2(
+        proposal_id=proposal_id,
+        base_graph_version=live_graph.gp.graph_version,
+        base_tick_idx=live_graph.snapshot.tick_idx,
+        base_live_step_seq=live_graph.snapshot.live_step_seq,
+        commit_token=commit_token,
+        target_scope="main",
+        candidate_graph_program=cand_gp,
+        candidate_graph_digest=cand_gp.semantic_digest(),
+        proposed_principal_focus=tuple(sorted(proposed_focus.items())),
+        old_contracts=(old_contract,),
+        new_contracts=new_contracts_t,
+        evidence_receipt_uids=uids,
+        draining_channel_policies=tuple(draining_channel_policies),
+        state_migration=mig,
+        qualitative_transition_claim=qualitative_transition_claim,
+    )
+    return check_and_commit(live_graph, batch, ledger=commit_ledger)
 
 
 def _eval_counterfactual_pairs(
@@ -783,17 +933,32 @@ def run_isolated_online_drift_episode(
                         commit_seq += 1
                         prop_focus = {str(k): (None if v is None else str(v)) for k, v in wmsg["proposed_principal_focus"].items()}
                         cur_focus = live_graph.snapshot.focus_map()
+                        pre_old_pkt = live_graph.snapshot.buffer_map().get("ch_old_pipe")
+                        pre_old_pr = cur_focus.get("N0")
+                        pre_old_pr_pkt = live_graph.snapshot.buffer_map().get(f"ch_{pre_old_pr}_to_N0") if pre_old_pr else None
+
                         if (
                             pre_commit_tick is not None
                             and not allow_post_init_principal_switch
                             and prop_focus.get("N0") != cur_focus.get("N0")
                         ):
                             live_commits_rejected += 1
+                            outcome = CommitOutcomeV2("Rejected", "FIXED_PRINCIPAL_POLICY", live_graph.gp.graph_version)
+                            commit_events_log.append(
+                                {
+                                    "new_principal": prop_focus.get("N0"),
+                                    "old_principal": pre_old_pr,
+                                    "reason": outcome.reason,
+                                    "status": outcome.status,
+                                    "tick": t,
+                                    "version_next": outcome.version_next,
+                                }
+                            )
                             resp = {
                                 "ok": False,
-                                "reason": "FIXED_PRINCIPAL_POLICY",
-                                "status": "Rejected",
-                                "version_next": live_graph.gp.graph_version,
+                                "reason": outcome.reason,
+                                "status": outcome.status,
+                                "version_next": outcome.version_next,
                             }
                             proc.stdin.write(json.dumps(resp, ensure_ascii=False) + "\n")
                             proc.stdin.flush()
@@ -801,95 +966,29 @@ def run_isolated_online_drift_episode(
 
                         try:
                             cand_gp = GraphProgramV2.from_json(wmsg["candidate_program_json"])
-                            if cand_gp.node_program("H_OLD").semantic_digest() != gp0.node_program("H_OLD").semantic_digest():
-                                raise ValueError("CANDIDATE_MODIFIED_H_OLD")
-                            if sorted(cand_gp.candidate_relations, key=lambda c: c.channel_id) != sorted(gp0.candidate_relations, key=lambda c: c.channel_id) or sorted(cand_gp.delivery_contracts, key=lambda d: d.channel_id) != sorted(gp0.delivery_contracts, key=lambda d: d.channel_id):
-                                raise ValueError("CANDIDATE_MODIFIED_GRAPH_CONTRACTS")
-                            if cand_gp.node_program("N0").num_buckets > max_buckets:
-                                raise ValueError("CANDIDATE_EXCEEDED_MAX_BUCKETS")
-
                             uids = tuple(str(u) for u in wmsg.get("evidence_receipt_uids", ()))
-                            cases_new: List[ContractCaseV2] = []
-                            if int(wmsg.get("assert_zero_error_on_receipts", 0)) == 1:
-                                cur_bmap = live_graph.snapshot.bucket_map()
-                                new_pr = prop_focus.get("N0")
-                                for idx_u, uid in enumerate(uids):
-                                    reg = live_graph.registered_receipts.get(uid)
-                                    if (
-                                        reg is not None
-                                        and uid in receipt_evidence_map
-                                        and reg.graph_version == live_graph.gp.graph_version
-                                        and reg.tick_idx == live_graph.snapshot.tick_idx
-                                        and reg.live_step_seq == live_graph.snapshot.live_step_seq
-                                    ):
-                                        x_ev, env_ev, y_ev = receipt_evidence_map[uid]
-                                        ch_inits = [
-                                            InFlightPacket("ch_old_pipe", "H_OLD", "OUT_OLD", cand_gp.graph_version, 0, (("old_out", 0),))
-                                        ]
-                                        if task.pr_delay == 1 and new_pr is not None:
-                                            ch_inits.append(
-                                                InFlightPacket(
-                                                    f"ch_{new_pr}_to_N0",
-                                                    new_pr,
-                                                    "N0",
-                                                    cand_gp.graph_version,
-                                                    0,
-                                                    (("p_val", env_ev[new_pr]["p_val"]),),
-                                                )
-                                            )
-                                        cases_new.append(
-                                            ContractCaseV2(
-                                                case_id=f"ev_{commit_seq}_{idx_u}",
-                                                init_buckets=(("H_OLD", cur_bmap["H_OLD"]), ("N0", cur_bmap["N0"])),
-                                                action_sequence=("STEP",),
-                                                receiver_id="OUT_MAIN",
-                                                field_name="out",
-                                                expected_sequence=(y_ev,),
-                                                principal_focus=tuple(sorted(prop_focus.items())),
-                                                external_inputs_seq=((("H_OLD", (("x_ord", x_ev),)), ("N0", (("x_ord", x_ev),))),),
-                                                env_readings_seq=(
-                                                    tuple((eid, (("p_val", fm["p_val"]),)) for eid, fm in sorted(env_ev.items())),
-                                                ),
-                                                channel_init=tuple(ch_inits),
-                                            )
-                                        )
-                            new_contracts_t = (
-                                (TaskContractV2("new_main_verified", "OUT_MAIN", "out", tuple(cases_new)),)
-                                if cases_new
-                                else ()
-                            )
                             q_claim_raw = wmsg.get("qualitative_transition_claim")
                             q_claim = (str(q_claim_raw[0]), str(q_claim_raw[1])) if q_claim_raw else None
                             drain_pols = tuple(
                                 (str(k), str(v)) for k, v in sorted(wmsg.get("draining_channel_policies", {}).items())
                             )
-                            mig = tuple(
-                                (nid, tuple((b, b) for b in live_graph.compatible_buckets.get(nid, (live_graph.snapshot.bucket_map()[nid],))))
-                                for nid in sorted(cand_gp.node_ids())
-                            )
-                            batch = ProposalBatchV2(
-                                proposal_id=f"prop_{commit_seq}",
-                                base_graph_version=live_graph.gp.graph_version,
-                                base_tick_idx=live_graph.snapshot.tick_idx,
-                                base_live_step_seq=live_graph.snapshot.live_step_seq,
-                                commit_token=f"tok_{task.seed}_{group_name}_{commit_seq}",
-                                target_scope="main",
-                                candidate_graph_program=cand_gp,
-                                candidate_graph_digest=cand_gp.semantic_digest(),
-                                proposed_principal_focus=tuple(sorted(prop_focus.items())),
-                                old_contracts=(old_contract,),
-                                new_contracts=new_contracts_t,
+
+                            outcome = validate_and_commit_online_proposal(
+                                live_graph=live_graph,
+                                gp0=gp0,
+                                old_contract=old_contract,
+                                cand_gp=cand_gp,
+                                proposed_focus=prop_focus,
                                 evidence_receipt_uids=uids,
-                                draining_channel_policies=drain_pols,
-                                state_migration=mig,
+                                receipt_evidence_map=receipt_evidence_map,
                                 qualitative_transition_claim=q_claim,
+                                draining_channel_policies=drain_pols,
+                                commit_token=f"tok_{task.seed}_{group_name}_{commit_seq}",
+                                proposal_id=f"prop_{commit_seq}",
+                                max_buckets=max_buckets,
+                                pr_delay=task.pr_delay,
+                                commit_ledger=commit_ledger,
                             )
-
-                            pre_old_pkt = live_graph.snapshot.buffer_map().get("ch_old_pipe")
-                            pre_old_pr = cur_focus.get("N0")
-                            pre_old_pr_pkt = live_graph.snapshot.buffer_map().get(f"ch_{pre_old_pr}_to_N0") if pre_old_pr else None
-
-                            outcome = check_and_commit(live_graph, batch, ledger=commit_ledger)
                             if outcome.status == "Committed":
                                 live_commits_committed += 1
                                 if pre_old_pkt is not None and live_graph.snapshot.buffer_map().get("ch_old_pipe") == pre_old_pkt:
@@ -929,6 +1028,16 @@ def run_isolated_online_drift_episode(
                             }
                         except Exception as exc:
                             live_commits_rejected += 1
+                            commit_events_log.append(
+                                {
+                                    "new_principal": prop_focus.get("N0"),
+                                    "old_principal": pre_old_pr,
+                                    "reason": str(exc),
+                                    "status": "Rejected",
+                                    "tick": t,
+                                    "version_next": live_graph.gp.graph_version,
+                                }
+                            )
                             resp = {"ok": False, "reason": str(exc), "status": "Rejected", "version_next": live_graph.gp.graph_version}
                         proc.stdin.write(json.dumps(resp, ensure_ascii=False) + "\n")
                         proc.stdin.flush()
@@ -1068,6 +1177,7 @@ def run_isolated_online_drift_episode(
         "in_flight_old_principal_drained": in_flight_old_principal_drained,
         "learner_nonzero_stress_practice_steps": int(learner_telemetry.get("nonzero_stress_practice_steps", 0)),
         "learner_reported_search_ops": int(learner_telemetry.get("reported_search_ops", 0)),
+        "learner_unknown_count": int(learner_telemetry.get("unknown_count", 0)),
         "live_commits_committed": live_commits_committed,
         "live_commits_rejected": live_commits_rejected,
         "old_task_violations": old_task_violations,

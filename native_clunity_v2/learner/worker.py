@@ -221,6 +221,27 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
     cand_probe_cnt: Dict[str, int] = {t: 0 for t in cand_targets}
     search_ops = 0
     nonzero_stress_practice = 0
+    unknown_count = 0
+
+    def _has_local_causal_witness(
+        cand_t: str,
+        rows: Sequence[Tuple[Bipolar, Dict[str, Bipolar], int, str]],
+    ) -> bool:
+        if cand_t not in perturbed_targets:
+            return False
+        for i in range(len(rows)):
+            x1, env1, y1, _ = rows[i]
+            for j in range(i + 1, len(rows)):
+                x2, env2, y2, _ = rows[j]
+                if x1 != x2:
+                    continue
+                if any(env1[eid] != env2[eid] for eid in cand_targets if eid != cand_t):
+                    continue
+                if env1[cand_t].net == env2[cand_t].net:
+                    continue
+                if y1 != y2:
+                    return True
+        return False
 
     def _fit_all_candidates(
         rows: Sequence[Tuple[Bipolar, Dict[str, Bipolar], int, str]],
@@ -332,11 +353,8 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
             sys.stdout.flush()
             continue
 
-        # Reset hypothesis rows on any post-commit mismatch!
-        if not committed_once:
-            if not active_rows:
-                active_rows.append((x_t, eff_env, obs_y, rcpt_uid))
-        elif not deliv_ok:
+        # Reset hypothesis rows on any uninitialized tick or post-commit mismatch!
+        if (not committed_once) or (not deliv_ok):
             active_rows = [(x_t, eff_env, obs_y, rcpt_uid)]
             perturbed_targets.clear()
 
@@ -345,7 +363,7 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
             scores = _fit_all_candidates(active_rows)
             while probes_remaining > 0:
                 zero_err = [t for t in cand_targets if scores[t][0] == 0]
-                if len(zero_err) == 1 and zero_err[0] in perturbed_targets:
+                if len(zero_err) == 1 and _has_local_causal_witness(zero_err[0], active_rows):
                     break
                 pick_t = _pick_probe_target(zero_err, scores, eff_env, x_t)
                 if pick_t is None:
@@ -366,12 +384,14 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
                 scores = _fit_all_candidates(active_rows)
 
             zero_err = [t for t in cand_targets if scores[t][0] == 0]
-            best_t = (
-                zero_err[0]
-                if zero_err
-                else min(cand_targets, key=lambda t: (scores[t][0], 0 if t in perturbed_targets else 1, t))
-            )
+            if not (len(zero_err) == 1 and _has_local_causal_witness(zero_err[0], active_rows)):
+                # Strict Unknown discipline: refuse to commit when principal identity lacks causal disambiguation!
+                unknown_count += 1
+                sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+                sys.stdout.flush()
+                continue
 
+            best_t = zero_err[0]
             # Ensure >= 2 distinct x_ord.net values so (b, w_ord, w_pr) is uniquely pinned!
             uniq_x_nets = {xr.net for xr, _, _, _ in active_rows}
             if len(uniq_x_nets) < 2 and probes_remaining > 0:
@@ -393,12 +413,17 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
                     if zero_err:
                         best_t = zero_err[0]
 
-            err_b, bq, wq = scores[best_t]
+            if len(zero_err) != 1 or not _has_local_causal_witness(best_t, active_rows):
+                unknown_count += 1
+                sys.stdout.write(json.dumps({"cmd": "advance"}) + "\n")
+                sys.stdout.flush()
+                continue
+
+            _err_b, bq, wq = scores[best_t]
             cand_gp = _update_node_n0_weights(gp, bq, wq)
             q_claim = ["N0", f"causal_verified_{cur_pr}_to_{best_t}"] if (cur_pr is not None and cur_pr != best_t) else None
             drain_pol = {f"ch_{cur_pr}_to_N0": "drain_discard"} if (cur_pr is not None and cur_pr != best_t) else {}
             cmsg = {
-                "assert_zero_error_on_receipts": 1 if err_b == 0 else 0,
                 "candidate_program_json": cand_gp.to_json(),
                 "cmd": "propose_commit",
                 "draining_channel_policies": drain_pol,
@@ -415,14 +440,13 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
                 cur_pr = best_t
                 committed_once = True
                 ticks_since_commit = 0
-        else:
+        elif cur_pr is not None:
             # Fixed-Principal Refit Baseline: principal cannot leave cur_pr, refit weights on recent mismatches
             samples_fix = [({"x_ord": hx, pr_slot: henv[cur_pr]}, hy) for hx, henv, hy in hist_rows[-8:]]
             bq, wq, _op, _th, _err, sops = fit_r1_bucket(samples_fix, all_port_names, allowed_ops=("net",))
             search_ops += sops
             cand_gp = _update_node_n0_weights(gp, bq, wq)
             cmsg = {
-                "assert_zero_error_on_receipts": 0,
                 "candidate_program_json": cand_gp.to_json(),
                 "cmd": "propose_commit",
                 "draining_channel_policies": {},
@@ -448,6 +472,7 @@ def _run_online_drift_worker(init: Mapping[str, Any]) -> int:
                 "telemetry": {
                     "nonzero_stress_practice_steps": nonzero_stress_practice,
                     "reported_search_ops": search_ops,
+                    "unknown_count": unknown_count,
                 },
             },
             ensure_ascii=False,
