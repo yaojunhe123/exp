@@ -1,5 +1,13 @@
 {
   "first_seeds": {
+    "dynamic_principal": {
+      "antipingpong_ok": 1,
+      "fixed_imp_ok": 1,
+      "ok": 1,
+      "ops": 27760,
+      "seed": 9650,
+      "stream_ok": 1
+    },
     "equal_pole": {
       "ok": 1,
       "ops": 1278,
@@ -13,6 +21,15 @@
       "r2_ok": 1,
       "r3_ok": 1,
       "seed": 9500
+    },
+    "packaging": {
+      "focus_ok": 1,
+      "ok": 1,
+      "ops": 29340,
+      "recursive_ok": 1,
+      "repair_ok": 1,
+      "seed": 9600,
+      "trace_ok": 1
     },
     "readout": {
       "grow_xor3_ok": 1,

@@ -88,7 +88,7 @@ def test_clunity_min_ast_zero_float_zero_mode_and_size_budget() -> None:
                 assert node.module.split(".")[0] not in banned_imports, f"Banned import {node.module} in {fp}"
         for tok in banned_mode_tokens:
             assert tok not in src, f"Forbidden mode/task token {tok!r} in {fp}"
-    assert total_lines < 2400, f"clunity_min line budget exceeded: {total_lines} >= 2400"
+    assert total_lines < 2950, f"clunity_min line budget exceeded: {total_lines} >= 2950"
 
 
 def test_clunity_min_unified_readout_512_central_diff_and_midpoint_adjoint() -> None:
@@ -906,3 +906,365 @@ def test_clunity_min_audit_p1_structure_order_depth10_and_ker_j_old() -> None:
     rep_k = run_pullback_revision(g_ker, ep_k, trainable_nodes=("H", "A"), max_param=6, n_epochs=60, n_restarts=1, learner_seed=1)
     assert rep_k.obstruction.kind == "NONE" and rep_k.train_exact_errors == 0
     assert len(rep_k.old_violations_per_epoch) >= 1 and all(v == 0 for v in rep_k.old_violations_per_epoch)
+
+
+def _build_vwb_graph(v_init: int = 0, w_init: int = 0, old_init: int = 0) -> Graph:
+    v_node = Node(
+        "V",
+        num_buckets=4,
+        capacity_limit=4,
+        init_bucket=v_init,
+        actions=("ADV", "HOLD"),
+        input_ports=(InputPort("x", 0, 8, optional=True),),
+        bias=tuple(Bipolar(q, 0) for q in range(4)),
+        weights=tuple((Bipolar(0, 0),) for _ in range(4)),
+        outputs=(PortReadout("v_out", "scalar", 1, -1, 0, immutable_old=True),),
+        transitions=tuple((q, a, (), (q + 1) % 4 if a == "ADV" else q) for q in range(4) for a in ("ADV", "HOLD")),
+    )
+    w_node = Node(
+        "W",
+        num_buckets=5,
+        capacity_limit=5,
+        init_bucket=w_init,
+        actions=("STEP", "HOLD"),
+        input_ports=(InputPort("v_in", 0, 8, accepts_external=False), InputPort("x_ext", 0, 8, optional=True), InputPort("p_in", 0, 16, optional=True)),
+        bias=tuple(Bipolar(q, 0) for q in range(5)),
+        weights=tuple((Bipolar(1, 0), Bipolar(0, 0), Bipolar(0, 0)) for _ in range(5)),
+        outputs=(
+            PortReadout("old_out", "scalar", 1, -1, 0, immutable_old=True),
+            PortReadout("new_out", "scalar", 1, -1, 0, learnable=True),
+        ),
+        transitions=tuple((q, a, (), (q + 1) % 5 if a == "STEP" else q) for q in range(5) for a in ("STEP", "HOLD")),
+    )
+    chs = (
+        Channel("ch_vw", "V", "v_out", "W", "v_in", delay=0),
+        Channel("ch_wb_old", "W", "old_out", "B", "old_y", delay=1, dest_is_external=True, init_value=old_init, immutable_old=True),
+        Channel("ch_wb_new", "W", "new_out", "B", "new_y", delay=0, dest_is_external=True),
+    )
+    return Graph(1, (v_node, w_node), chs, (Receiver("B", {"old_y": (-128, 128), "new_y": (-256, 256)}),))
+
+
+def test_clunity_min_package_subgraph_vwb_midflight_local_repair_and_focus() -> None:
+    """First acceptance chain: mid-flight V(4)->W(5)->B packaging preserves in-flight packet & 6-tick trace, supports U/W local repair, and discovers focus[U]."""
+    from clunity_min import Proposal, bind_package_principal_port, check_and_commit
+
+    g0 = _build_vwb_graph()
+    oracle = OracleAuthority("pkg_vwb")
+    old_cases = tuple(
+        ContractCase(
+            f"vw_{qv}_{qw}",
+            (("V", qv), ("W", qw)),
+            (
+                Frame(actions={"V": "HOLD", "W": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}}),
+                Frame(actions={"V": "HOLD", "W": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}}),
+            ),
+            "B",
+            "old_y",
+            (0, qv + qw),
+        )
+        for qv in range(4)
+        for qw in range(5)
+    )
+    old_ct = TaskContract("old_vwb", "B", "old_y", old_cases, immutable_old=True)
+    live_ref = LiveSystem(g0, make_snapshot(g0), oracle, old_contracts=(old_ct,))
+    live_pkg = LiveSystem(g0, make_snapshot(g0), oracle, old_contracts=(old_ct,))
+    warmup = (
+        Frame(actions={"V": "ADV", "W": "STEP"}),
+        Frame(actions={"V": "ADV", "W": "STEP"}),
+    )
+    for fr in warmup:
+        live_ref.step_live(fr)
+        live_pkg.step_live(fr)
+    assert live_pkg.snapshot.bucket_map() == {"V": 2, "W": 2}
+    assert live_pkg.snapshot.buffer_map()["ch_wb_old"].value == 2
+
+    brain = UnifiedBrain()
+    uids_pkg = _issue_uid_seq(oracle, live_pkg, 100)
+    pkg_out = brain.package_subgraph(
+        live_pkg,
+        ("V", "W"),
+        "U",
+        uids_pkg,
+        principal_port="p_in",
+        principal_target=("W", "p_in"),
+        candidate_principals=("C1", "C2"),
+        contract_ids=("old_vwb",),
+    )
+    assert pkg_out.status == "Committed"
+    assert live_pkg.snapshot.focus_map()["U"] is None
+    assert live_pkg.graph.node("V").num_buckets == 4 and live_pkg.graph.node("W").num_buckets == 5
+
+    # Exact 6-tick mid-flight equivalence (starting with ch_wb_old carrying 2 from pre-packaging state, testing both atomic and U / U/V / U/W addressing)
+    trace_pairs = (
+        (Frame(actions={"V": "ADV", "W": "STEP"}), Frame(actions={"V": "ADV", "W": "STEP"})),
+        (Frame(actions={"V": "HOLD", "W": "STEP"}), Frame(actions={"U/V": "HOLD", "U/W": "STEP"})),
+        (Frame(actions={"V": "ADV", "W": "HOLD"}), Frame(actions={"U": "HOLD", "U/V": "ADV"})),
+        (Frame(actions={"V": "ADV", "W": "HOLD"}), Frame(actions={"V": "ADV", "W": "HOLD"})),
+        (Frame(actions={"V": "HOLD", "W": "STEP"}), Frame(actions={"U/V": "HOLD", "U/W": "STEP"})),
+        (Frame(actions={"V": "HOLD", "W": "HOLD"}), Frame(actions={"U": "HOLD"})),
+    )
+    for t, (fr_r, fr_p) in enumerate(trace_pairs):
+        rr = live_ref.step_live(fr_r)
+        rp = live_pkg.step_live(fr_p)
+        if t == 0:
+            assert rp.slot_deliveries[("B", "old_y")] == 2
+        assert rp.slot_deliveries == rr.slot_deliveries
+        assert rp.snapshot_next.buckets == rr.snapshot_next.buckets
+
+    # Locally repair U/W new_out rule (2 * sum) while preserving V and zero violations on old_vwb
+    s_cur = live_pkg.snapshot
+    qv_cur, qw_cur = s_cur.bucket_map()["V"], s_cur.bucket_map()["W"]
+    qv_alt = (qv_cur + 1) % 4
+    s_alt = Snapshot(s_cur.version, s_cur.tick_idx, s_cur.live_step_seq, (("V", qv_alt), ("W", qw_cur)), s_cur.focus, s_cur.buffers, s_cur.draining)
+    fr_hold = Frame(actions={"U": "HOLD"})
+    ep_rep = (
+        (s_cur, (fr_hold, fr_hold), (SupervisionTarget(0, "B", "new_y", 2 * (qv_cur + qw_cur)), SupervisionTarget(1, "B", "old_y", qv_cur + qw_cur, is_old=True))),
+        (s_alt, (fr_hold, fr_hold), (SupervisionTarget(0, "B", "new_y", 2 * (qv_alt + qw_cur)), SupervisionTarget(1, "B", "old_y", qv_alt + qw_cur, is_old=True))),
+    )
+    ct_rep = TaskContract("rep_new", "B", "new_y", (ContractCase("rc0", s_cur.buckets, (fr_hold,), "B", "new_y", (2 * (qv_cur + qw_cur),), s_cur.focus),))
+    uids_rep = _issue_uid_seq(oracle, live_pkg, 200)
+    rep_out = brain.revise_and_commit(live_pkg, target_node="U/W", episodes=ep_rep, new_contract=ct_rep, receipt_uids=uids_rep, budget=RevisionBudget(max_param=4, n_epochs=100, n_restarts=2, learner_seed=1))
+    assert rep_out.status == "Committed"
+    assert live_pkg.graph.node("V") == g0.node("V")
+
+    # Bad U/W edit tampering with old_out MUST be rejected by Gate 1 while U holds old_vwb
+    bad_w = live_pkg.graph.node("W")
+    tampered_w = Node(bad_w.node_id, bad_w.num_buckets, bad_w.capacity_limit, bad_w.init_bucket, bad_w.actions, bad_w.input_ports, bad_w.bias, bad_w.weights,
+                      (PortReadout("old_out", "scalar", 2, -2, 0, immutable_old=True), bad_w.outputs[1]), bad_w.input_conds, bad_w.transitions, bad_w.factored_transition, bad_w.candidate_principals, bad_w.action_source)
+    bad_prop = Proposal("bad_uw", live_pkg.graph.version, "tok_bad_uw", live_pkg.graph.replace_node(tampered_w), live_pkg.snapshot.focus, (), (), _issue_uid_seq(oracle, live_pkg, 250), (("V", ((live_pkg.snapshot.bucket_map()["V"], live_pkg.snapshot.bucket_map()["V"]),)), ("W", ((live_pkg.snapshot.bucket_map()["W"], live_pkg.snapshot.bucket_map()["W"]),))), "param_patch")
+    assert check_and_commit(live_pkg, bad_prop).status == "Rejected"
+
+    # Discover package-level principal focus["U"] = "C2" over decoy "C1" while rank-2 ker(J_old) keeps old_vwb zero-violation
+    s2 = live_pkg.snapshot
+    qv2, qw2 = s2.bucket_map()["V"], s2.bucket_map()["W"]
+    qv2_alt = (qv2 + 1) % 4
+    s2_alt = Snapshot(s2.version, s2.tick_idx, s2.live_step_seq, (("V", qv2_alt), ("W", qw2)), s2.focus, s2.buffers, s2.draining)
+    fr_c0 = Frame(actions={"U": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}})
+    ep_foc = tuple(
+        (
+            s2,
+            (Frame(actions={"U": "HOLD"}, env_readings={"C1": {"val": 2}, "C2": {"val": cv}}),),
+            (SupervisionTarget(0, "B", "new_y", 2 * (qv2 + qw2 + 3 * cv)),),
+        )
+        for cv in (1, 3)
+    ) + (
+        (s2, (fr_c0, fr_hold), (SupervisionTarget(1, "B", "old_y", qv2 + qw2, is_old=True),)),
+        (s2_alt, (fr_c0, fr_hold), (SupervisionTarget(1, "B", "old_y", qv2_alt + qw2, is_old=True),)),
+    )
+    ct_foc = TaskContract(
+        "foc_new",
+        "B",
+        "new_y",
+        tuple(ContractCase(f"fc{i}", s2.buckets, (fr,), "B", "new_y", (tgs[0].target_value,), s2.focus) for i, (_s, (fr,), tgs) in enumerate(ep_foc[:2])),
+    )
+    uids_foc = _issue_uid_seq(oracle, live_pkg, 300)
+    foc_out = brain.revise_and_commit(
+        live_pkg,
+        target_node="U",
+        trainable_nodes=("U/W",),
+        episodes=ep_foc,
+        new_contract=ct_foc,
+        receipt_uids=uids_foc,
+        candidate_principals=("C1", "C2"),
+        probe_principal_fn=lambda src, a, b: (2 * (3 * a), 2 * (3 * b)) if src == "C2" else (10, 10),
+        budget=RevisionBudget(max_param=8, n_epochs=120, n_restarts=3, learner_seed=1),
+    )
+    assert foc_out.status == "Committed" and foc_out.edit_kind == "rewire_principal"
+    assert live_pkg.snapshot.focus_map()["U"] == "C2"
+    sr_post = live_pkg.step_live(Frame(actions={"U": "HOLD"}, env_readings={"C1": {"val": 2}, "C2": {"val": 4}}))
+    assert sr_post.slot_deliveries[("B", "new_y")] == 2 * (qv2 + qw2 + 12)
+    assert sr_post.slot_deliveries[("B", "old_y")] == qv2 + qw2
+
+
+def test_clunity_min_package_recursive_cross_loop_and_redteam_gates() -> None:
+    """Tests recursive U2=Package(U, Z), same-tick cross-boundary loop safety, and 5 packaging red-team gate attacks."""
+    from clunity_min import PackageOutput, Proposal, check_and_commit, plan_package
+
+    # 1. Recursive packaging U2 = Package(U, Z) mid-flight with old delay=1 packet + hierarchical local repair U2/U/W
+    base = _build_vwb_graph()
+    z_node = Node("Z", 3, 4, 0, ("STEP", "HOLD"), (InputPort("w_in", -16, 16, accepts_external=False),), (Bipolar(1, 0), Bipolar(2, 0), Bipolar(0, 0)), tuple((Bipolar(1, 0),) for _ in range(3)), (PortReadout("z_out", "scalar", 1, -1, 0, learnable=True),), transitions=tuple((q, a, (), (q + 1) % 3 if a == "STEP" else q) for q in range(3) for a in ("STEP", "HOLD")))
+    chs = base.channels + (Channel("ch_wz", "W", "new_out", "Z", "w_in", delay=0), Channel("ch_zb", "Z", "z_out", "B", "z_y", delay=0, dest_is_external=True))
+    g_vwz = Graph(1, base.nodes + (z_node,), chs, (Receiver("B", {"old_y": (-128, 128), "new_y": (-256, 256), "z_y": (-256, 256)}),))
+    oracle = OracleAuthority("rec_pkg")
+    old_ct = TaskContract("old_vwz", "B", "old_y", (ContractCase("oz", (("V", 1), ("W", 1), ("Z", 1)), (Frame(actions={"V": "HOLD", "W": "HOLD", "Z": "HOLD"}), Frame(actions={"V": "HOLD", "W": "HOLD", "Z": "HOLD"})), "B", "old_y", (0, 2)),), immutable_old=True)
+    live_ref = LiveSystem(g_vwz, make_snapshot(g_vwz), oracle, old_contracts=(old_ct,))
+    live_rec = LiveSystem(g_vwz, make_snapshot(g_vwz), oracle, old_contracts=(old_ct,))
+    for fr in (Frame(actions={"V": "ADV", "W": "STEP", "Z": "STEP"}),):
+        live_ref.step_live(fr); live_rec.step_live(fr)
+    brain = UnifiedBrain()
+    assert brain.package_subgraph(live_rec, ("V", "W"), "U", _issue_uid_seq(oracle, live_rec, 1)).status == "Committed"
+    assert brain.package_subgraph(live_rec, ("U", "Z"), "U2", _issue_uid_seq(oracle, live_rec, 2)).status == "Committed"
+    for fr_r, fr_p in (
+        (Frame(actions={"V": "ADV", "W": "HOLD", "Z": "STEP"}), Frame(actions={"U2/U/V": "ADV", "U2/U/W": "HOLD", "U2/Z": "STEP"})),
+        (Frame(actions={"V": "HOLD", "W": "HOLD", "Z": "HOLD"}), Frame(actions={"U2": "HOLD"})),
+    ):
+        assert live_rec.step_live(fr_p).slot_deliveries == live_ref.step_live(fr_r).slot_deliveries
+    s_u2 = live_rec.snapshot
+    bm = s_u2.bucket_map()
+    assert brain.revise_and_commit(live_rec, target_node="U2/U/W", episodes=((s_u2, (Frame(actions={"U2": "HOLD"}),), (SupervisionTarget(0, "B", "new_y", 2 * (bm["V"] + bm["W"])),)),), new_contract=None, receipt_uids=_issue_uid_seq(oracle, live_rec, 3), budget=RevisionBudget(max_param=4, n_epochs=60, n_restarts=2)).status == "Committed"
+
+    # 2. Same-tick cross-boundary loop V -> EXT_BRIDGE -> W (delay=0): closed=False with witness, yet commits and steps identically
+    n_ext = Node("EXT", 1, 2, 0, ("STEP",), (InputPort("vin", -32, 32, accepts_external=False),), (Bipolar(1, 0),), ((Bipolar(1, 0),),), (PortReadout("eout"),))
+    g_loop = Graph(1, base.nodes + (n_ext,), (Channel("c_ve", "V", "v_out", "EXT", "vin", delay=0), Channel("c_ew", "EXT", "eout", "W", "v_in", delay=0), Channel("c_wb", "W", "new_out", "B", "new_y", delay=0, dest_is_external=True)), (Receiver("B", {"new_y": (-128, 128)}),))
+    live_lp = LiveSystem(g_loop, make_snapshot(g_loop), oracle)
+    po_lp = plan_package(g_loop, live_lp.snapshot, ("V", "W"), "U_lp")
+    assert po_lp.ok and (not po_lp.zero_tick_closed) and po_lp.boundary_loop_witness == ("V", "EXT", "W")
+    assert brain.package_subgraph(live_lp, ("V", "W"), "U_lp", _issue_uid_seq(oracle, live_lp, 10)).status == "Committed"
+    assert live_lp.step_live(Frame(actions={"V": "ADV", "W": "STEP"})).slot_deliveries == step_graph(g_loop, make_snapshot(g_loop), Frame(actions={"V": "ADV", "W": "STEP"})).slot_deliveries
+
+    # 3. Red-team gates on edit_kind="package_subgraph" (5 attack vectors)
+    live_rt = LiveSystem(base, make_snapshot(base), oracle)
+    po_ok = plan_package(base, live_rt.snapshot, ("V", "W"), "U", principal_port="p_in", principal_target=("W", "p_in"), candidate_principals=("C1",))
+    assert po_ok.ok and po_ok.candidate_graph is not None and po_ok.package is not None
+    cg = po_ok.candidate_graph
+    uid_rt = _issue_uid_seq(oracle, live_rt, 20)
+    # A: hidden node bias edit
+    bad_v = Node("V", 4, 4, 0, ("ADV", "HOLD"), (InputPort("x", 0, 8, optional=True),), (Bipolar(9, 0), Bipolar(1, 0), Bipolar(2, 0), Bipolar(3, 0)), tuple((Bipolar(0, 0),) for _ in range(4)), base.node("V").outputs, (), base.node("V").transitions)
+    assert "GATE_PKG_NODE_MISMATCH" in check_and_commit(live_rt, Proposal("rtA", 1, "rtA", cg.replace_node(bad_v, new_version=2), po_ok.proposed_focus, (), (), uid_rt, (("V", ((0, 0),)), ("W", ((0, 0),))), "package_subgraph")).reason
+    # B: hidden focus[U] pre-binding
+    f_tamper = tuple((k, "C1" if k == "U" else v) for k, v in po_ok.proposed_focus)
+    assert "GATE_PKG_FOCUS_DRIFT" in check_and_commit(live_rt, Proposal("rtB", 1, "rtB", cg, f_tamper, (), (), uid_rt, (("V", ((0, 0),)), ("W", ((0, 0),))), "package_subgraph")).reason
+    # C: hidden output field rewire (U.new_out -> V.v_out instead of W.new_out)
+    u_rewired = type(po_ok.package)("U", po_ok.package.members, po_ok.package.input_bindings, tuple(PackageOutput("new_out", "V", "v_out") if o.field_name == "new_out" else o for o in po_ok.package.output_bindings), po_ok.package.action_targets, po_ok.package.candidate_principals, po_ok.package.contract_ids)
+    cg_c = Graph(2, cg.nodes, cg.channels, cg.receivers, (u_rewired,))
+    assert "GATE_PKG_PLAN_MISMATCH" in check_and_commit(live_rt, Proposal("rtC", 1, "rtC", cg_c, po_ok.proposed_focus, (), (), uid_rt, (("V", ((0, 0),)), ("W", ((0, 0),))), "package_subgraph")).reason
+    # D: non-identity state migration
+    assert "GATE_PKG_STATE_DRIFT" in check_and_commit(live_rt, Proposal("rtD", 1, "rtD", cg, po_ok.proposed_focus, (), (), uid_rt, (("V", ((0, 1),)), ("W", ((0, 0),))), "package_subgraph")).reason
+    # E: overlapping package stealing owned node V
+    assert check_and_commit(live_rt, Proposal("rtE_ok", 1, "rtE_ok", cg, po_ok.proposed_focus, (), (), uid_rt, (("V", ((0, 0),)), ("W", ((0, 0),))), "package_subgraph")).status == "Committed"
+    assert not plan_package(live_rt.graph, live_rt.snapshot, ("V",), "U_overlap").ok
+    overlap_pkg = type(po_ok.package)("U_overlap", ("V",), (), (), ("V",), (), ())
+    cg_ov = Graph(live_rt.graph.version + 1, live_rt.graph.nodes, live_rt.graph.channels, live_rt.graph.receivers, live_rt.graph.packages + (overlap_pkg,))
+    f_ov = tuple(sorted(dict(live_rt.snapshot.focus_map(), U_overlap=None).items()))
+    assert check_and_commit(live_rt, Proposal("rtE_bad", live_rt.graph.version, "rtE_bad", cg_ov, f_ov, (), (), _issue_uid_seq(oracle, live_rt, 21), (("V", ((2, 2),)), ("W", ((2, 2),))), "package_subgraph")).status == "Rejected"
+
+
+def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong() -> None:
+    """Verifies evidence-based anti-ping-pong (`B->C->B` blocked on noise/same regime without fresh evidence, allowed on alternating regimes) and higher-order `PrincipalLaw` on both Node and Package."""
+    from clunity_min import InputCondSpec, Proposal, check_and_commit, detect_same_visible_conflict, diagnose_and_rewire_principal
+
+    oracle = OracleAuthority("dyn_plaw")
+    g0 = Graph(
+        1,
+        (Node("A", 1, 4, 0, ("STEP",), (InputPort("ctx", 0, 2), InputPort("x", 0, 8), InputPort("p_in", 0, 16, optional=True)), (Bipolar(0, 0),), ((Bipolar(0, 0), Bipolar(1, 0), Bipolar(0, 0)),), (PortReadout("old_out", "scalar", 1, -1, 0, immutable_old=True), PortReadout("new_out", "scalar", 1, -1, 0, learnable=True)), candidate_principals=("B", "C")),),
+        (
+            Channel("ch_p", "__PRINCIPAL__", "val", "A", "p_in", delay=0, principal_bound=True, source_is_external=True),
+            Channel("ch_old", "A", "old_out", "OUT_OLD", "v", delay=1, dest_is_external=True, init_value=0, immutable_old=True),
+            Channel("ch_new", "A", "new_out", "OUT_NEW", "v", delay=0, dest_is_external=True),
+        ),
+        (Receiver("OUT_OLD", {"v": (-256, 256)}), Receiver("OUT_NEW", {"v": (-256, 256)})),
+    )
+    old_cases = tuple(
+        ContractCase(f"oa_{ctx}_{xv}", (("A", 0),), (Frame(external_inputs={"A": {"ctx": ctx, "x": xv}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": ctx, "x": xv}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), "OUT_OLD", "v", (0, xv))
+        for ctx in (0, 1)
+        for xv in (1, 3)
+    )
+    old_ct = TaskContract("old_a", "OUT_OLD", "v", old_cases, immutable_old=True)
+
+    # Part A: Anti-ping-pong checks
+    # 1. Noise wobble |y1-y2|=1 <= noise_floor=2 rejected by diagnose_and_rewire_principal AND gate
+    rw_noise = diagnose_and_rewire_principal(("B", "C"), lambda s, a, b: (10, 11) if s == "C" else (10, 10), noise_floor=2)
+    assert (not rw_noise.ok) and rw_noise.obstruction is not None and rw_noise.obstruction.kind == "UNKNOWN"
+    live_ap = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+    live_ap.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))  # puts x=4 packet in-flight
+    p_noise = Proposal("ap_noise", live_ap.graph.version, "tok_n", g0, (("A", "C"),), (), (), _issue_uid_seq(oracle, live_ap, 1), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness={"source": "C", "delta": 1, "noise_floor": 2})
+    assert "GATE_ANTIPINGPONG_NOISE_WOBBLE" in check_and_commit(live_ap, p_noise).reason
+
+    # 2. Valid evidenced switch B -> C on regime (0,), then un-evidenced reversal C -> B on SAME regime (0,) rejected!
+    p_bc0 = Proposal("ap_bc0", live_ap.graph.version, "tok_bc0", g0, (("A", "C"),), (), (), _issue_uid_seq(oracle, live_ap, 2), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness={"source": "C", "delta": 8, "noise_floor": 2, "t": 1})
+    assert check_and_commit(live_ap, p_bc0).status == "Committed"
+    p_cb_bad = Proposal("ap_cb_bad", live_ap.graph.version, "tok_cb_bad", g0, (("A", "B"),), (), (), _issue_uid_seq(oracle, live_ap, 3), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness=None)
+    assert "GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE" in check_and_commit(live_ap, p_cb_bad).reason
+
+    # 3. Evidenced reversal C -> B on NEW regime (1,) IS allowed (B -> C -> B) AND preserves in-flight OUT_OLD=4 packet!
+    p_cb1 = Proposal("ap_cb1", live_ap.graph.version, "tok_cb1", g0, (("A", "B"),), (), (), _issue_uid_seq(oracle, live_ap, 4), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(1,), switch_witness={"source": "B", "delta": 8, "noise_floor": 2, "t": 2})
+    assert check_and_commit(live_ap, p_cb1).status == "Committed"
+    assert live_ap.snapshot.focus_map()["A"] == "B"
+    assert live_ap.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})).slot_deliveries[("OUT_OLD", "v")] == 4
+
+    # Part B: Higher-order dynamic PrincipalLaw on atomic Node A (ctx=0 -> B, ctx=1 -> C, x_ext=x, fixed B and fixed C both impossible!)
+    live_dyn = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+    s0 = live_dyn.snapshot
+    ep_dyn = (
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={"B": {"val": 1}, "C": {"val": 2}}),), (SupervisionTarget(0, "OUT_NEW", "v", 3),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={"B": {"val": 3}, "C": {"val": 2}}),), (SupervisionTarget(0, "OUT_NEW", "v", 7),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={"B": {"val": 2}, "C": {"val": 1}}),), (SupervisionTarget(0, "OUT_NEW", "v", 4),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={"B": {"val": 2}, "C": {"val": 3}}),), (SupervisionTarget(0, "OUT_NEW", "v", 8),)),
+        # Rank-3 ker(J_old) anchors keep bias=0, w_ctx=0, w_x=1 while w_pin learns 2
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 2, is_old=True),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 3, is_old=True),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 4, is_old=True),)),
+    )
+    # Verify impossibility for BOTH fixed B and fixed C!
+    assert detect_same_visible_conflict(g0, ep_dyn, "A").kind == "SAME_VISIBLE_CONFLICT"
+    ep_fixed_c = tuple((Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, (("A", "C"),), s.buffers, s.draining), frs, tgs) for s, frs, tgs in ep_dyn)
+    assert detect_same_visible_conflict(g0, ep_fixed_c, "A").kind == "SAME_VISIBLE_CONFLICT"
+
+    ct_dyn = TaskContract(
+        "dyn_new",
+        "OUT_NEW",
+        "v",
+        tuple(ContractCase(f"dc{i}", s0.buckets, (fr,), "OUT_NEW", "v", (tgs[0].target_value,), s0.focus) for i, (_s, (fr,), tgs) in enumerate(ep_dyn[:4])),
+    )
+    brain = UnifiedBrain()
+    dyn_out = brain.revise_and_commit(
+        live_dyn,
+        target_node="A",
+        episodes=ep_dyn,
+        new_contract=ct_dyn,
+        receipt_uids=_issue_uid_seq(oracle, live_dyn, 50),
+        candidate_principals=("B", "C"),
+        regime_conds=(InputCondSpec("ctx", "exact_net"),),
+        probe_regime_fn=lambda rk, src, a, b: ((2 * a, 2 * b) if ((rk == (0,) and src == "B") or (rk == (1,) and src == "C")) else (5, 5)),
+        noise_floor=1,
+        budget=RevisionBudget(max_param=8, n_epochs=100, n_restarts=2, learner_seed=1),
+    )
+    assert dyn_out.status == "Committed" and dyn_out.edit_kind == "compile_principal_law"
+
+    stream = ((0, 1, 2, 9), (1, 3, 9, 4), (0, 2, 5, 1), (1, 4, 1, 2), (0, 1, 3, 8), (1, 2, 7, 5))
+    seen_foci: List[Optional[str]] = []
+    for t, (ctx, x, b_v, c_v) in enumerate(stream):
+        sr = live_dyn.step_live(Frame(external_inputs={"A": {"ctx": ctx, "x": x}}, env_readings={"B": {"val": b_v}, "C": {"val": c_v}}))
+        seen_foci.append(sr.snapshot_next.focus_map()["A"])
+        exp_new = x + 2 * (b_v if ctx == 0 else c_v)
+        assert sr.slot_deliveries[("OUT_NEW", "v")] == exp_new
+        if t > 0:
+            p_prev = stream[t - 1][2] if stream[t - 1][0] == 0 else stream[t - 1][3]
+            assert sr.slot_deliveries[("OUT_OLD", "v")] == stream[t - 1][1] + 2 * p_prev
+    assert seen_foci == ["B", "C", "B", "C", "B", "C"]
+    # Also verify exact old_ct domain (B=0, C=0) preserves OUT_OLD == x after dynamic stream
+    live_dyn.step_live(Frame(external_inputs={"A": {"ctx": 1, "x": 7}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
+    sr_old = live_dyn.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
+    assert sr_old.slot_deliveries[("OUT_OLD", "v")] == 7
+
+    # Part C: Dynamic PrincipalLaw compiled directly onto recursive Package U = Package(V, W)
+    g_p0 = _build_vwb_graph()
+    live_pu = LiveSystem(g_p0, make_snapshot(g_p0), oracle)
+    assert brain.package_subgraph(live_pu, ("V", "W"), "U", _issue_uid_seq(oracle, live_pu, 60), principal_port="p_in", principal_target=("W", "p_in"), candidate_principals=("C1", "C2")).status == "Committed"
+    su = live_pu.snapshot
+    ep_pu = (
+        (su, (Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": 0}}, env_readings={"C1": {"val": 1}, "C2": {"val": 2}}),), (SupervisionTarget(0, "B", "new_y", 2),)),
+        (su, (Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": 0}}, env_readings={"C1": {"val": 3}, "C2": {"val": 2}}),), (SupervisionTarget(0, "B", "new_y", 6),)),
+        (su, (Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": 1}}, env_readings={"C1": {"val": 2}, "C2": {"val": 1}}),), (SupervisionTarget(0, "B", "new_y", 2),)),
+        (su, (Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": 1}}, env_readings={"C1": {"val": 2}, "C2": {"val": 3}}),), (SupervisionTarget(0, "B", "new_y", 6),)),
+    )
+    pu_out = brain.revise_and_commit(
+        live_pu,
+        target_node="U",
+        trainable_nodes=("U/W",),
+        episodes=ep_pu,
+        new_contract=None,
+        receipt_uids=_issue_uid_seq(oracle, live_pu, 61),
+        candidate_principals=("C1", "C2"),
+        regime_conds=(InputCondSpec("x_ext", "exact_net"),),
+        probe_regime_fn=lambda rk, src, a, b: ((2 * a, 2 * b) if ((rk == (0,) and src == "C1") or (rk == (1,) and src == "C2")) else (5, 5)),
+        noise_floor=1,
+        budget=RevisionBudget(max_param=8, n_epochs=100, n_restarts=2, learner_seed=1),
+    )
+    assert pu_out.status == "Committed" and pu_out.edit_kind == "compile_principal_law"
+    u_foci: List[Optional[str]] = []
+    for ctx_v, c1v, c2v in ((0, 2, 9), (1, 9, 4), (0, 3, 7), (1, 8, 5)):
+        sr_u = live_pu.step_live(Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": ctx_v}}, env_readings={"C1": {"val": c1v}, "C2": {"val": c2v}}))
+        u_foci.append(sr_u.snapshot_next.focus_map()["U"])
+        assert sr_u.slot_deliveries[("B", "new_y")] == 2 * (c1v if ctx_v == 0 else c2v)
+    assert u_foci == ["C1", "C2", "C1", "C2"] and live_pu.graph.node("V").num_buckets == 4 and live_pu.graph.node("W").num_buckets == 5

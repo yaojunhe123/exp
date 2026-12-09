@@ -1,19 +1,21 @@
 {
   "audit": {
     "clunity_min_files": 6,
-    "clunity_min_lines": 2375,
-    "compression_ratio_per_1000": 4713,
+    "clunity_min_lines": 2839,
+    "compression_ratio_per_1000": 3943,
     "float_consts": 0,
     "float_names": 0,
     "legacy_v2_lines": 11193,
     "mode_switches": 0
   },
   "deterministic_ops": {
+    "dynamic_principal_total_ops": 414440,
     "equal_pole_total_ops": 40320,
     "k24_total_queries": 3380,
     "k8_total_queries": 3380,
     "lifelong_total_ops": 48720,
     "m8_total_queries": 340,
+    "packaging_total_ops": 405696,
     "readout_total_ops": 2663212,
     "smooth_1d_total_ops": 15584940,
     "smooth_2d_total_ops": 99964800

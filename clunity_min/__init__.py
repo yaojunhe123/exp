@@ -1,9 +1,9 @@
 """Unified Minimal CLUnity (`clunity_min`): 5-Module Pure-Integer Self-Evolving Architecture."""
 from .brain import BrainOutcome, RevisionBudget, UnifiedBrain
 from .gate import CommitOutcome, LiveSystem, check_and_commit
-from .kernel import SCALE, Delivery, PullbackReport, StepResult, SupervisionTarget, align_gauges, detect_same_visible_conflict, prune_dead_nodes, resolve_schedule_and_channels, run_pullback_revision, step_graph
-from .model import ABSENT, BIPOLAR_ZERO, Bipolar, Channel, ContractCase, FactoredTransition, Frame, Graph, InFlightPacket, InputCondSpec, InputPort, Node, Obstruction, OracleAuthority, PortReadout, Proposal, Receipt, Receiver, Snapshot, TaskContract, assert_no_floats, canonical_json_dumps, canonical_sha256, clamp, lcg_next, make_snapshot, round_div
-from .structure import ProductMitosisOutcome, QuotientOutcome, RewireOutcome, diagnose_and_rewire_principal, discover_product_and_mitosis, grow_expressivity_branches, refine_quotient_suffix
+from .kernel import SCALE, Delivery, PullbackReport, StepResult, SupervisionTarget, align_gauges, detect_same_visible_conflict, expand_frame, is_package_zero_tick_closed, prune_dead_nodes, resolve_schedule_and_channels, resolve_tick_focus, run_pullback_revision, step_graph, validate_packages
+from .model import ABSENT, BIPOLAR_ZERO, Bipolar, Channel, ContractCase, FactoredTransition, Frame, Graph, InFlightPacket, InputCondSpec, InputPort, Node, Obstruction, OracleAuthority, Package, PackageInput, PackageOutput, PortReadout, PrincipalLaw, PrincipalRule, Proposal, Receipt, Receiver, Snapshot, SwitchRecord, TaskContract, assert_no_floats, canonical_json_dumps, canonical_sha256, clamp, lcg_next, make_snapshot, round_div
+from .structure import DynamicLawOutcome, PackageOutcome, ProductMitosisOutcome, QuotientOutcome, RewireOutcome, bind_package_principal_port, diagnose_and_rewire_principal, discover_dynamic_principal_law, discover_product_and_mitosis, grow_expressivity_branches, plan_package, refine_quotient_suffix
 __all__ = [
     "ABSENT",
     "BIPOLAR_ZERO",
@@ -13,6 +13,7 @@ __all__ = [
     "CommitOutcome",
     "ContractCase",
     "Delivery",
+    "DynamicLawOutcome",
     "FactoredTransition",
     "Frame",
     "Graph",
@@ -23,7 +24,13 @@ __all__ = [
     "Node",
     "Obstruction",
     "OracleAuthority",
+    "Package",
+    "PackageInput",
+    "PackageOutcome",
+    "PackageOutput",
     "PortReadout",
+    "PrincipalLaw",
+    "PrincipalRule",
     "ProductMitosisOutcome",
     "Proposal",
     "PullbackReport",
@@ -36,24 +43,32 @@ __all__ = [
     "Snapshot",
     "StepResult",
     "SupervisionTarget",
+    "SwitchRecord",
     "TaskContract",
     "UnifiedBrain",
     "align_gauges",
     "assert_no_floats",
+    "bind_package_principal_port",
     "canonical_json_dumps",
     "canonical_sha256",
     "check_and_commit",
     "clamp",
     "detect_same_visible_conflict",
     "diagnose_and_rewire_principal",
+    "discover_dynamic_principal_law",
     "discover_product_and_mitosis",
+    "expand_frame",
     "grow_expressivity_branches",
+    "is_package_zero_tick_closed",
     "lcg_next",
     "make_snapshot",
+    "plan_package",
     "prune_dead_nodes",
     "refine_quotient_suffix",
     "resolve_schedule_and_channels",
+    "resolve_tick_focus",
     "round_div",
     "run_pullback_revision",
     "step_graph",
+    "validate_packages",
 ]

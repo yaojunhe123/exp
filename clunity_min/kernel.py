@@ -43,37 +43,160 @@ class PullbackReport:
     old_violations_per_epoch: Tuple[int, ...]
     training_ops: int
     obstruction: Obstruction
+def _resolve_pkg_output(graph: Graph, entity_id: str, field_name: str) -> Tuple[str, str]:
+    node_set, cur_id, cur_f = set(graph.node_ids()), entity_id, field_name
+    for _ in range(len(graph.packages) + 1):
+        if cur_id in node_set:
+            if cur_f not in graph.node(cur_id).output_map(): raise ValueError(f"INVALID_PACKAGE:unknown_output_field:{cur_id}.{cur_f}")
+            return cur_id, cur_f
+        nxt = next((o for o in graph.package(cur_id).output_bindings if o.field_name == cur_f), None)
+        if nxt is None: raise ValueError(f"INVALID_PACKAGE:unbound_output:{cur_id}.{cur_f}")
+        cur_id, cur_f = nxt.source_id, nxt.source_field
+    raise ValueError(f"INVALID_PACKAGE:output_cycle:{entity_id}.{field_name}")
+def _resolve_pkg_input(graph: Graph, entity_id: str, slot_name: str) -> Tuple[Tuple[str, str], ...]:
+    if entity_id in set(graph.node_ids()):
+        if all(p.port_id != slot_name for p in graph.node(entity_id).input_ports): raise ValueError(f"INVALID_PACKAGE:unknown_input_port:{entity_id}.{slot_name}")
+        return ((entity_id, slot_name),)
+    matches = [b for b in graph.package(entity_id).input_bindings if b.port_id == slot_name]
+    if not matches: raise ValueError(f"INVALID_PACKAGE:unbound_input:{entity_id}.{slot_name}")
+    out: List[Tuple[str, str]] = []
+    for b in matches: out.extend(_resolve_pkg_input(graph, b.target_id, b.target_port))
+    return tuple(dict.fromkeys(out))
+def validate_packages(graph: Graph) -> None:
+    if not graph.packages: return
+    node_set, rec_set = set(graph.node_ids()), set(graph.receiver_map().keys())
+    pids = [p.package_id for p in graph.packages]
+    if len(set(pids)) != len(pids): raise ValueError("INVALID_PACKAGE:duplicate_package_id")
+    pkg_set = set(pids)
+    for pid in pids:
+        if "/" in pid or pid in node_set or pid in rec_set: raise ValueError(f"INVALID_PACKAGE:bad_package_id:{pid}")
+    all_ent, owned = node_set | pkg_set, set()
+    for p in graph.packages:
+        if not p.members: raise ValueError(f"INVALID_PACKAGE:empty_package:{p.package_id}")
+        for mid in p.members:
+            if mid not in all_ent: raise ValueError(f"INVALID_PACKAGE:unknown_member:{p.package_id}:{mid}")
+            if mid in owned: raise ValueError(f"INVALID_PACKAGE:multi_parent_member:{mid}")
+            owned.add(mid)
+    for p in graph.packages:
+        graph.atomic_members(p.package_id)
+        mset = set(p.members)
+        for at in p.action_targets:
+            if at not in mset: raise ValueError(f"INVALID_PACKAGE:bad_action_target:{p.package_id}:{at}")
+        out_names = [o.field_name for o in p.output_bindings]
+        if len(set(out_names)) != len(out_names): raise ValueError(f"INVALID_PACKAGE:duplicate_output:{p.package_id}")
+        for o in p.output_bindings:
+            if o.source_id not in mset: raise ValueError(f"INVALID_PACKAGE:output_not_member:{p.package_id}:{o.source_id}")
+            _resolve_pkg_output(graph, p.package_id, o.field_name)
+        for ib in p.input_bindings:
+            if ib.target_id not in mset: raise ValueError(f"INVALID_PACKAGE:input_not_member:{p.package_id}:{ib.target_id}")
+            if not _resolve_pkg_input(graph, ib.target_id, ib.target_port): raise ValueError(f"INVALID_PACKAGE:empty_input_target:{p.package_id}:{ib.port_id}")
+def expand_frame(graph: Graph, frame: Frame) -> Frame:
+    if not graph.packages: return frame
+    node_set, pkg_map, pmap = set(graph.node_ids()), graph.package_map(), graph.parent_map()
+    exp_acts, pkg_acts = {}, {}
+    for k, act in frame.actions.items():
+        tgt = graph.resolve_target(k)[0] if "/" in k else k
+        if tgt in node_set: exp_acts[tgt] = act
+        elif tgt in pkg_map: pkg_acts[tgt] = act
+    for nid in node_set:
+        if nid in exp_acts: continue
+        nd, cur = graph.node(nid), nid
+        if nd.action_source and nd.action_source in frame.actions: continue
+        while cur in pmap:
+            par = pmap[cur]
+            ppkg = pkg_map[par]
+            if ppkg.action_targets and cur not in ppkg.action_targets: break
+            if par in pkg_acts and pkg_acts[par] in nd.actions:
+                exp_acts[nid] = pkg_acts[par]; break
+            cur = par
+    exp_ext: Dict[str, Dict[str, Any]] = {}
+    def _acc_ext(nid: str, port_id: str, val: Any) -> None:
+        if val is ABSENT: return
+        d = exp_ext.setdefault(nid, {})
+        d[port_id] = _to_bipolar(d[port_id]).add(_to_bipolar(val)) if port_id in d else val
+    for k, pdict in sorted(frame.external_inputs.items()):
+        tgt = graph.resolve_target(k)[0] if "/" in k else k
+        if tgt in node_set:
+            for pid, val in sorted(pdict.items()): _acc_ext(tgt, pid, val)
+        elif tgt in pkg_map:
+            for pid, val in sorted(pdict.items()):
+                if val is ABSENT: continue
+                for leaf_id, leaf_port in _resolve_pkg_input(graph, tgt, pid): _acc_ext(leaf_id, leaf_port, val)
+    return Frame(exp_acts, exp_ext, frame.env_readings)
 def resolve_schedule_and_channels(graph: Graph, focus: Mapping[str, Optional[str]]) -> Tuple[Tuple[str, ...], Tuple[Channel, ...]]:
-    node_set = set(graph.node_ids())
-    resolved: List[Channel] = []
+    if graph.packages: validate_packages(graph)
+    node_set, pkg_set, resolved = set(graph.node_ids()), set(graph.package_ids()), []
     for ch in sorted(graph.channels, key=lambda c: c.channel_id):
         if ch.principal_bound:
             actual_src = focus.get(ch.dest_id)
-            if actual_src is None:
-                continue
-            resolved.append(Channel(ch.channel_id, actual_src, ch.source_field, ch.dest_id, ch.dest_slot, ch.delay, True, ch.dest_is_external, actual_src not in node_set, ch.init_value, ch.immutable_old))
+            if actual_src is None: continue
+            src_id, src_ext = actual_src, (actual_src not in node_set) and (actual_src not in pkg_set)
         else:
-            resolved.append(ch)
+            src_id, src_ext = ch.source_id, ch.source_is_external
+        src_field = ch.source_field
+        if (not src_ext) and (src_id in pkg_set): src_id, src_field = _resolve_pkg_output(graph, src_id, ch.source_field)
+        dests = ((ch.dest_id, ch.dest_slot),) if (ch.dest_is_external or ch.dest_id not in pkg_set) else _resolve_pkg_input(graph, ch.dest_id, ch.dest_slot)
+        if len(dests) == 1:
+            resolved.append(Channel(ch.channel_id, src_id, src_field, dests[0][0], dests[0][1], ch.delay, ch.principal_bound, ch.dest_is_external, src_ext, ch.init_value, ch.immutable_old))
+        else:
+            if ch.delay == 1: raise ValueError(f"DELAY1_PACKAGE_FANOUT:{ch.channel_id}")
+            for idx, (did, dslot) in enumerate(dests):
+                resolved.append(Channel(f"{ch.channel_id}@{idx}", src_id, src_field, did, dslot, ch.delay, ch.principal_bound, ch.dest_is_external, src_ext, ch.init_value, ch.immutable_old))
     adj: Dict[str, Set[str]] = {n: set() for n in node_set}
     indeg: Dict[str, int] = {n: 0 for n in node_set}
     for ch in resolved:
-        if ch.delay == 0 and (not ch.source_is_external) and (not ch.dest_is_external):
-            if ch.source_id in node_set and ch.dest_id in node_set and ch.dest_id not in adj[ch.source_id]:
-                adj[ch.source_id].add(ch.dest_id)
-                indeg[ch.dest_id] += 1
+        if ch.delay == 0 and (not ch.source_is_external) and (not ch.dest_is_external) and ch.source_id in node_set and ch.dest_id in node_set and ch.dest_id not in adj[ch.source_id]:
+            adj[ch.source_id].add(ch.dest_id); indeg[ch.dest_id] += 1
     ready = sorted(n for n, deg in indeg.items() if deg == 0)
     sched: List[str] = []
     while ready:
-        cur = ready.pop(0)
-        sched.append(cur)
+        cur = ready.pop(0); sched.append(cur)
         for nxt in sorted(adj[cur]):
             indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                ready.append(nxt)
-                ready.sort()
-    if len(sched) != len(node_set):
-        raise ValueError("UNSUPPORTED_ZERO_TICK_CYCLE")
+            if indeg[nxt] == 0: ready.append(nxt); ready.sort()
+    if len(sched) != len(node_set): raise ValueError("UNSUPPORTED_ZERO_TICK_CYCLE")
     return tuple(sched), tuple(resolved)
+def is_package_zero_tick_closed(graph: Graph, package_id: str, focus: Mapping[str, Optional[str]]) -> Tuple[bool, Optional[Tuple[str, ...]]]:
+    _sched, channels = resolve_schedule_and_channels(graph, focus)
+    m_atoms, adj = set(graph.atomic_members(package_id)), {}
+    for ch in channels:
+        if ch.delay == 0 and (not ch.source_is_external) and (not ch.dest_is_external): adj.setdefault(ch.source_id, set()).add(ch.dest_id)
+    for m1 in sorted(m_atoms):
+        for ext in sorted(adj.get(m1, ())):
+            if ext in m_atoms: continue
+            parent_walk: Dict[str, Optional[str]] = {ext: m1}
+            q_walk: List[str] = [ext]
+            while q_walk:
+                u = q_walk.pop(0)
+                for v in sorted(adj.get(u, ())):
+                    if v in m_atoms:
+                        path, cur = [v, u], parent_walk[u]
+                        while cur is not None: path.append(cur); cur = parent_walk.get(cur)
+                        return False, tuple(reversed(path))
+                    if v not in parent_walk: parent_walk[v] = u; q_walk.append(v)
+    return True, None
+def resolve_tick_focus(graph: Graph, base_focus: Mapping[str, Optional[str]], buckets: Mapping[str, int], raw_frame: Frame, exp_frame: Frame) -> Dict[str, Optional[str]]:
+    if not (any(n.principal_law is not None for n in graph.nodes) or any(p.principal_law is not None for p in graph.packages)):
+        return dict(base_focus)
+    eff = dict(base_focus)
+    for nd in graph.nodes:
+        if nd.principal_law is not None:
+            slots = exp_frame.external_inputs.get(nd.node_id, {})
+            cvals = tuple(ic.evaluate(slots.get(ic.port_id, ABSENT)) for ic in nd.principal_law.regime_conds)
+            eff[nd.node_id] = nd.principal_law.select(buckets.get(nd.node_id), cvals)
+    for pkg in graph.packages:
+        if pkg.principal_law is not None:
+            raw_p = raw_frame.external_inputs.get(pkg.package_id, {})
+            cvals_l: List[int] = []
+            for ic in pkg.principal_law.regime_conds:
+                if ic.port_id in raw_p:
+                    v = raw_p[ic.port_id]
+                else:
+                    lid, lport = _resolve_pkg_input(graph, pkg.package_id, ic.port_id)[0]
+                    v = exp_frame.external_inputs.get(lid, {}).get(lport, ABSENT)
+                cvals_l.append(ic.evaluate(v))
+            eff[pkg.package_id] = pkg.principal_law.select(None, tuple(cvals_l))
+    return eff
 def _to_bipolar(val: Any) -> Bipolar:
     return val if isinstance(val, Bipolar) else Bipolar.signed(int(val))
 def _accum_bipolar_val(rv: Any, mult: int) -> Tuple[int, int]:
@@ -83,10 +206,13 @@ def _accum_bipolar_val(rv: Any, mult: int) -> Tuple[int, int]:
     return (vi * mult, 0) if vi >= 0 else (0, (-vi) * mult)
 def step_graph(graph: Graph, snapshot: Snapshot, frame: Frame) -> StepResult:
     """Authoritative exact (`scale=1`) graph execution using unified `PortReadout`."""
-    focus = snapshot.focus_map()
-    sched, channels = resolve_schedule_and_channels(graph, focus)
+    if graph.packages: validate_packages(graph)
+    raw_frame, focus, cur_b = frame, snapshot.focus_map(), snapshot.bucket_map()
+    frame = expand_frame(graph, raw_frame)
+    eff_focus = resolve_tick_focus(graph, focus, cur_b, raw_frame, frame)
+    sched, channels = resolve_schedule_and_channels(graph, eff_focus)
     node_set, rec_map = set(sched), graph.receiver_map()
-    cur_b, buf_map, cur_tick = snapshot.bucket_map(), snapshot.buffer_map(), snapshot.tick_idx
+    buf_map, cur_tick = snapshot.buffer_map(), snapshot.tick_idx
     staged_b, cur_pub, next_bufs = {}, {}, {}
     deliveries: List[Delivery] = []
     rec_slot_vals: Dict[Tuple[str, str], Bipolar] = {}
@@ -171,7 +297,7 @@ def step_graph(graph: Graph, snapshot: Snapshot, frame: Frame) -> StepResult:
     slot_delivs = {k: (v if rec_slot_is_bip[k] else v.net) for k, v in rec_slot_vals.items()}
     rem_drain = tuple(p for p in snapshot.draining if p.arrival_tick > cur_tick)
     nxt_snap = Snapshot(graph.version, cur_tick + 1, snapshot.live_step_seq + 1, tuple((n, staged_b[n]) for n in sorted(node_set)),
-                        tuple((n, focus[n]) for n in sorted(node_set)), tuple(sorted(next_bufs.values(), key=lambda p: p.channel_id)), rem_drain)
+                        tuple((eid, eff_focus.get(eid)) for eid in sorted(graph.focus_entity_ids())), tuple(sorted(next_bufs.values(), key=lambda p: p.channel_id)), rem_drain)
     return StepResult(nxt_snap, tuple(deliveries), tuple(overloads), node_poles, node_stress, ops, slot_delivs)
 @dataclass(frozen=True)
 class _EdgeRef:
@@ -213,8 +339,9 @@ class _CompiledEpisodes:
     feeds_external: Set[str]
     anchor_inputs: Tuple[Mapping[str, Tuple[int, ...]], ...]
 def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[Frame], Sequence[SupervisionTarget]]]) -> _CompiledEpisodes:
-    focus = episodes[0][0].focus_map()
-    sched, channels = resolve_schedule_and_channels(graph, focus)
+    has_dyn = any(n.principal_law is not None for n in graph.nodes) or any(p.principal_law is not None for p in graph.packages)
+    base_focus = episodes[0][0].focus_map()
+    sched, channels = resolve_schedule_and_channels(graph, base_focus)
     nid_to_idx = {nid: i for i, nid in enumerate(sched)}
     out_is_bip = {(nid, r.field_name): (r.kind == "bipolar") for nid in sched for r in graph.node(nid).outputs}
     out_fields = {nid: set(graph.node(nid).output_map().keys()) for nid in sched}
@@ -233,10 +360,16 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
         deliv_hs: Set[Tuple[int, str, str]] = set()
         steps_all, ep_anchor, node_stat_net = [], {}, {}
         rec_ids = set(graph.receiver_map().keys())
-        for t, fr in enumerate(frames):
+        for t, fr_raw in enumerate(frames):
+            fr = expand_frame(graph, fr_raw)
             cur_tick = snap0.tick_idx + t
             next_b, next_buf = {}, {}
-            for ch in channels:
+            if has_dyn:
+                eff_f = resolve_tick_focus(graph, snap0.focus_map(), cur_b, fr_raw, fr)
+                t_sched, t_channels = resolve_schedule_and_channels(graph, eff_f)
+            else:
+                t_sched, t_channels = sched, channels
+            for ch in t_channels:
                 if ch.delay == 1 and ch.dest_is_external:
                     bm = buf_meta.get(ch.channel_id)
                     if bm is not None and bm[0] == cur_tick and bm[3] == ch.source_id:
@@ -252,7 +385,8 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
                     px, nx = _accum_bipolar_val(pkt.value, SCALE)
                     deliv_sp[kd] = deliv_sp.get(kd, 0) + px; deliv_sn[kd] = deliv_sn.get(kd, 0) + nx; deliv_hs.add(kd)
             t_steps: List[_StepRef] = []
-            for n_idx, nid in enumerate(sched):
+            for nid in t_sched:
+                n_idx = nid_to_idx[nid]
                 nd = graph.node(nid)
                 q_b = cur_b[nid]
                 act = fr.actions.get(nid, fr.actions.get(nd.action_source, nd.actions[0]) if nd.action_source else nd.actions[0])
@@ -268,7 +402,7 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
                         px, nx = _accum_bipolar_val(val, SCALE)
                         s_xp[sid] += px; s_xn[sid] += nx
                         ext_max[nid] = max(ext_max[nid], abs(val.net) if isinstance(val, Bipolar) else abs(int(val)))
-                for ch in channels:
+                for ch in t_channels:
                     if ch.dest_id != nid:
                         continue
                     rk = (ch.source_id, ch.source_field, ch.delay, nid, ch.dest_slot)
@@ -308,7 +442,7 @@ def _compile_episodes(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[
                         ep_anchor[nid] = tuple(round_div(sl.stat_xp_s - sl.stat_xn_s, SCALE) + sum(node_stat_net.get(e.src_idx, 0) for e in sl.edges) for sl in slots_l)
                 t_steps.append(_StepRef(t, n_idx, nid, q_b, slots_l, 1 + len(nd.input_ports)))
                 next_b[nid] = nd.next_bucket(q_b, act, ())
-            for ch in channels:
+            for ch in t_channels:
                 if ch.delay == 0 and ch.dest_is_external:
                     kd = (t, ch.dest_id, ch.dest_slot)
                     if ch.source_is_external:
@@ -545,8 +679,8 @@ def _build_updated_graph(
         outs = tuple(PortReadout(r.field_name, r.kind, *ro_map.get((nid, r.field_name), (r.alpha_pos, r.alpha_neg, r.alpha_tau)),
                                  divisor=r.divisor, threshold=r.threshold, learnable=r.learnable, immutable_old=r.immutable_old)
                      if (r.learnable and not r.immutable_old) else r for r in nd.outputs)
-        new_nodes.append(Node(nid, nd.num_buckets, nd.capacity_limit, nd.init_bucket, nd.actions, nd.input_ports, bs, ws, outs, nd.input_conds, nd.transitions, nd.factored_transition, nd.candidate_principals, nd.action_source))
-    return Graph(new_version, tuple(new_nodes), graph0.channels, graph0.receivers)
+        new_nodes.append(Node(nid, nd.num_buckets, nd.capacity_limit, nd.init_bucket, nd.actions, nd.input_ports, bs, ws, outs, nd.input_conds, nd.transitions, nd.factored_transition, nd.candidate_principals, nd.action_source, nd.principal_law))
+    return Graph(new_version, tuple(new_nodes), graph0.channels, graph0.receivers, graph0.packages)
 def _eval_exact_graph(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[Frame], Sequence[SupervisionTarget]]]) -> Tuple[int, int, int, int, int, int, Tuple[int, ...], int]:
     old_e = new_e = l1 = l2 = max_e = ops = 0
     failed: List[int] = []
@@ -741,13 +875,24 @@ def prune_dead_nodes(
     return cur_g
 def detect_same_visible_conflict(graph: Graph, episodes: Sequence[Tuple[Snapshot, Sequence[Frame], Sequence[SupervisionTarget]]], target_node: str) -> Optional[Obstruction]:
     seen: Dict[Tuple[Any, ...], Tuple[int, Any]] = {}
+    leaf_ids = graph.atomic_members(target_node)
     for idx, (snap0, frames, targs) in enumerate(episodes):
-        if len(frames) != 1:
+        if not frames or any((not tg.is_old) and tg.tick_idx != 0 for tg in targs):
             continue
-        fr = frames[0]
-        q = snap0.bucket_map()[target_node]
-        act = fr.actions.get(target_node, graph.node(target_node).actions[0])
-        _s, active_chs = resolve_schedule_and_channels(graph, snap0.focus_map())
+        fr = expand_frame(graph, frames[0])
+        bm = snap0.bucket_map()
+        eff_focus = resolve_tick_focus(graph, snap0.focus_map(), bm, frames[0], fr)
+        _s, active_chs = resolve_schedule_and_channels(graph, eff_focus)
+        vis_b = set(leaf_ids)
+        changed = True
+        while changed:
+            changed = False
+            for ch in active_chs:
+                if (not ch.source_is_external) and (not ch.dest_is_external) and ch.dest_id in vis_b and ch.source_id not in vis_b:
+                    vis_b.add(ch.source_id); changed = True
+        vis_ids = tuple(sorted(vis_b))
+        q = tuple(bm[vid] for vid in vis_ids)
+        act = tuple(fr.actions.get(vid, graph.node(vid).actions[0]) for vid in vis_ids)
         vis_sources = sorted({(ch.source_id, ch.source_field) for ch in active_chs if ch.source_is_external})
         ext = tuple((nid, tuple(sorted((k, v.pos if isinstance(v, Bipolar) else v, v.neg if isinstance(v, Bipolar) else 0) for k, v in d.items()))) for nid, d in sorted(fr.external_inputs.items()))
         env_vis = tuple((sid, sf, (rv.pos, rv.neg) if isinstance(rv, Bipolar) else (rv, 0)) for sid, sf in vis_sources for rv in (fr.env_readings.get(sid, {}).get(sf),) )
@@ -776,6 +921,7 @@ def run_pullback_revision(
     w_caps = {n: int(weight_caps[n]) if (weight_caps and n in weight_caps) else max_param for n in trainable_nodes}
     b_caps = {n: int(bias_caps[n]) if (bias_caps and n in bias_caps) else max_param for n in trainable_nodes}
     cplan = _compile_episodes(graph0, episodes)
+    active_bks = {(st.nid, st.q_before) for _T, steps_t, _ts in cplan.episodes for ts_tick in steps_t for st in ts_tick}
     stress_nodes: Set[str] = set()
     has_old_net: Set[str] = set()
     for nid in trainable_nodes:
@@ -878,7 +1024,7 @@ def run_pullback_revision(
                         base_s = 1 if (j % 2 == 0) else -1
                         sgn = 1 if is_hid else (base_s if r_idx == 1 else -base_s)
                         sh_w[(nid, q, j)] = _proj(sgn * u_w[nid] * SCALE, 0, wc, nid in pure_stress)
-                    elif r_idx == 0:
+                    elif r_idx == 0 or (nid, q) not in active_bks:
                         sh_w[(nid, q, j)] = [w0.pos * SCALE, w0.neg * SCALE]
                     else:
                         rng = lcg_next(rng)
@@ -896,7 +1042,7 @@ def run_pullback_revision(
                 elif r_idx in (1, 2) and len(trainable_nodes) > 1 and small_lattice:
                     bv = (-(h_idx_map[nid] % 3) * u_b[nid] * SCALE) if is_hid else (0 if r_idx == 1 else u_b[nid] * SCALE)
                     sh_b[(nid, q)] = _proj(bv, 0, bc, nid in pure_stress)
-                elif r_idx == 0:
+                elif r_idx == 0 or (nid, q) not in active_bks:
                     sh_b[(nid, q)] = [b0.pos * SCALE, b0.neg * SCALE]
                 else:
                     rng = lcg_next(rng)
@@ -1005,6 +1151,8 @@ def run_pullback_revision(
             for pmap, caps_m in ((cb, b_caps), (cw, w_caps)):
                 for k in sorted(pmap):
                     nid, cap = k[0], caps_m[k[0]]
+                    if (nid, k[1]) not in active_bks:
+                        continue
                     deltas = ((1, 1), (-1, -1)) if nid in net_locked else ((1, -1), (-1, 1), (1, 0), (-1, 0), (0, 1), (0, -1))
                     for dp, dn in deltas:
                         p0, n0 = pmap[k]

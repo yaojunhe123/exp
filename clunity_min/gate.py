@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from .kernel import resolve_schedule_and_channels, step_graph
-from .model import ABSENT, BIPOLAR_ZERO, Bipolar, ContractCase, Frame, Graph, InFlightPacket, OracleAuthority, Proposal, Receipt, Snapshot, TaskContract, canonical_sha256
+from .model import ABSENT, BIPOLAR_ZERO, Bipolar, ContractCase, Frame, Graph, InFlightPacket, OracleAuthority, Proposal, Receipt, Snapshot, SwitchRecord, TaskContract, canonical_sha256
 @dataclass(frozen=True)
 class CommitOutcome:
     status: str  # "Committed" | "Rejected" | "Stale"
@@ -24,6 +24,7 @@ class LiveSystem:
     consumed_tokens: Set[str] = field(default_factory=set)
     compatible_buckets: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     immutable_digests: Dict[str, str] = field(default_factory=dict)
+    switch_history: List[SwitchRecord] = field(default_factory=list)
     def __post_init__(self) -> None:
         if not self.compatible_buckets:
             self.compatible_buckets = {nid: (b,) for nid, b in self.snapshot.bucket_map().items()}
@@ -51,14 +52,19 @@ def _replay_case(
     for nid in nids:
         bmap.setdefault(nid, graph.node(nid).init_bucket)
     focus = dict(default_focus) if case.focus is None else dict(case.focus)
-    for nid in nids:
-        focus.setdefault(nid, None)
+    f_eids = sorted(graph.focus_entity_ids())
+    for eid in f_eids:
+        focus.setdefault(eid, None)
+    try:
+        _, exp_chs = resolve_schedule_and_channels(graph, focus)
+    except Exception as exc:
+        return [], f"RUNTIME_ERROR:{case.case_id}:init:{exc}"
     init_bufs = case.channel_init or tuple(
         InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
-        for ch in graph.channels
+        for ch in exp_chs
         if ch.delay == 1 and ch.init_value is not None
     )
-    snap = Snapshot(version=graph.version, tick_idx=0, live_step_seq=0, buckets=tuple((nid, bmap[nid]) for nid in nids), focus=tuple((nid, focus[nid]) for nid in nids), buffers=init_bufs)
+    snap = Snapshot(version=graph.version, tick_idx=0, live_step_seq=0, buckets=tuple((nid, bmap[nid]) for nid in nids), focus=tuple((eid, focus[eid]) for eid in f_eids), buffers=init_bufs)
     outs: List[Any] = []
     for t, fr in enumerate(case.frames):
         try:
@@ -92,15 +98,19 @@ def _enumerate_boundary_frames(graph: Graph, focus: Mapping[str, Optional[str]],
                 vals.extend([Bipolar(lo, lo), Bipolar(hi, lo), Bipolar(lo, hi), Bipolar(hi, hi)])
             ext_choices.append((nid, p.port_id, vals))
     env_choices: List[Tuple[str, str, List[Any]]] = []
+    all_chs = list(channels)
+    for ent, plaw in [(n.node_id, n.principal_law) for n in graph.nodes if n.principal_law] + [(p.package_id, p.principal_law) for p in graph.packages if p.principal_law]:
+        for rp in plaw.referenced_principals():
+            all_chs.extend(resolve_schedule_and_channels(graph, {**focus, ent: rp})[1])
     dest_bounds: Dict[Tuple[str, str], Tuple[int, int]] = {}
-    for ch in channels:
+    for ch in all_chs:
         if ch.source_is_external and not ch.dest_is_external:
             dp = next((p for p in graph.node(ch.dest_id).input_ports if p.port_id == ch.dest_slot), None)
             if dp is not None:
                 cur_lo, cur_hi = dest_bounds.get((ch.source_id, ch.source_field), (-8, 8))
                 dest_bounds[(ch.source_id, ch.source_field)] = (max(cur_lo, dp.min_val), min(cur_hi, dp.max_val))
     seen_env: Set[Tuple[str, str]] = set()
-    for ch in channels:
+    for ch in all_chs:
         if ch.source_is_external and (ch.source_id, ch.source_field) not in seen_env:
             seen_env.add((ch.source_id, ch.source_field))
             lo_e, hi_e = dest_bounds.get((ch.source_id, ch.source_field), (0, 8))
@@ -134,6 +144,16 @@ def _enumerate_boundary_frames(graph: Graph, focus: Mapping[str, Optional[str]],
                 if len(frames) >= max_frames:
                     return frames
     return frames
+def _verify_switch_evidence(witness: Any, expected_src: Optional[str]) -> Tuple[bool, str]:
+    if witness is None: return False, "MISSING_WITNESS"
+    if isinstance(witness, dict):
+        delta, nf, wsrc = int(witness.get("delta", 0)), int(witness.get("noise_floor", 0)), witness.get("source")
+        if delta <= nf: return False, f"NOISE_WOBBLE:{delta}<={nf}"
+        if wsrc is not None and expected_src is not None and wsrc != expected_src: return False, "WITNESS_SOURCE_MISMATCH"
+        return True, "OK"
+    if isinstance(witness, tuple) and len(witness) == 2 and isinstance(witness[0], int) and isinstance(witness[1], int):
+        return (witness[0] != witness[1], "ZERO_DELTA" if witness[0] == witness[1] else "OK")
+    return bool(witness), "OK" if witness else "EMPTY_WITNESS"
 def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
     """Authoritative single-entry 4-gate check & atomic commit."""
     v0 = live.graph.version
@@ -225,7 +245,7 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
         tick_idx=0,
         live_step_seq=0,
         buckets=tuple((nid, cand_g.node(nid).init_bucket) for nid in sorted(cand_sched)),
-        focus=tuple((nid, cand_focus.get(nid)) for nid in sorted(cand_sched)),
+        focus=tuple((eid, cand_focus.get(eid)) for eid in sorted(cand_g.focus_entity_ids())),
         buffers=tuple(
             InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, cand_g.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
             for ch in cand_channels
@@ -239,8 +259,69 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
             return CommitOutcome("Rejected", f"GATE4_FRAME_ERROR:{exc}", v0)
         if sr.receiver_overloads:
             return CommitOutcome("Rejected", f"GATE4_RECEIVER_OVERLOAD:{sr.receiver_overloads}", v0)
-    # Gate 3: Hot Handoff + In-Flight Packet Preservation + Distinguishable State Check
+    live_sched, live_channels = resolve_schedule_and_channels(live.graph, live_focus)
+    live_bufs = live.snapshot.buffer_map()
+    live_ch_map = {ch.channel_id: ch for ch in live_channels}
+    cand_ch_map = {ch.channel_id: ch for ch in cand_channels}
+    cand_rec_map = cand_g.receiver_map()
+    cand_sched_set = set(cand_sched)
+    cand_focus_t = tuple((eid, cand_focus.get(eid)) for eid in sorted(cand_g.focus_entity_ids()))
     mig_map = {nid: dict(pairs) for nid, pairs in proposal.state_migration}
+    if proposal.edit_kind == "package_subgraph":
+        if tuple(sorted(cand_g.nodes, key=lambda n: n.node_id)) != tuple(sorted(live.graph.nodes, key=lambda n: n.node_id)):
+            return CommitOutcome("Rejected", "GATE_PKG_NODE_MISMATCH", v0)
+        if cand_g.receivers != live.graph.receivers:
+            return CommitOutcome("Rejected", "GATE_PKG_RECEIVER_MISMATCH", v0)
+        cand_pmap = cand_g.package_map()
+        if len(cand_g.packages) <= len(live.graph.packages) or not all(cand_pmap.get(p.package_id) == p for p in live.graph.packages):
+            return CommitOutcome("Rejected", "GATE_PKG_NO_NEW_PACKAGE", v0)
+        for eid in live.graph.focus_entity_ids():
+            if cand_focus.get(eid) != live_focus.get(eid):
+                return CommitOutcome("Rejected", f"GATE_PKG_FOCUS_DRIFT:{eid}", v0)
+        for pid in set(cand_g.package_ids()) - set(live.graph.package_ids()):
+            if cand_focus.get(pid) is not None:
+                return CommitOutcome("Rejected", f"GATE_PKG_FOCUS_DRIFT:{pid}", v0)
+        if cand_sched != live_sched or cand_channels != live_channels:
+            return CommitOutcome("Rejected", "GATE_PKG_PLAN_MISMATCH", v0)
+        for nid, old_bks in live.compatible_buckets.items():
+            mmap = mig_map.get(nid, {b: b for b in old_bks})
+            if any(mmap.get(b, b) != b for b in old_bks):
+                return CommitOutcome("Rejected", f"GATE_PKG_STATE_DRIFT:{nid}", v0)
+        for cid, pkt in sorted(live_bufs.items()):
+            cch = cand_ch_map.get(cid)
+            if cch is None or cch.delay != 1 or cch.source_id != pkt.source_id or cch.dest_id != pkt.dest_id:
+                return CommitOutcome("Rejected", f"GATE_PKG_INFLIGHT_MISMATCH:{cid}", v0)
+        def _pkt_sigs(pkts: Sequence[InFlightPacket]) -> Tuple[Any, ...]:
+            return tuple((p.channel_id, p.source_id, p.dest_id, p.arrival_tick, p.value, p.dest_slot, p.dest_is_external, p.immutable_old) for p in pkts)
+        cand_live_snap = Snapshot(cand_g.version, live.snapshot.tick_idx, live.snapshot.live_step_seq, live.snapshot.buckets, cand_focus_t, live.snapshot.buffers, live.snapshot.draining)
+        if frames:
+            for fr0 in frames[:16]:
+                rl1, rc1 = step_graph(live.graph, live.snapshot, fr0), step_graph(cand_g, cand_live_snap, fr0)
+                if (rl1.slot_deliveries != rc1.slot_deliveries or rl1.deliveries != rc1.deliveries or rl1.receiver_overloads != rc1.receiver_overloads
+                        or rl1.node_poles != rc1.node_poles or rl1.snapshot_next.buckets != rc1.snapshot_next.buckets
+                        or _pkt_sigs(rl1.snapshot_next.buffers) != _pkt_sigs(rc1.snapshot_next.buffers)
+                        or _pkt_sigs(rl1.snapshot_next.draining) != _pkt_sigs(rc1.snapshot_next.draining)):
+                    return CommitOutcome("Rejected", "GATE_PKG_STEP_MISMATCH:t0", v0)
+                rl2, rc2 = step_graph(live.graph, rl1.snapshot_next, frames[0]), step_graph(cand_g, rc1.snapshot_next, frames[0])
+                if (rl2.slot_deliveries != rc2.slot_deliveries or rl2.deliveries != rc2.deliveries
+                        or rl2.snapshot_next.buckets != rc2.snapshot_next.buckets or _pkt_sigs(rl2.snapshot_next.buffers) != _pkt_sigs(rc2.snapshot_next.buffers)):
+                    return CommitOutcome("Rejected", "GATE_PKG_STEP_MISMATCH:t1", v0)
+    switched_ents = [(eid, live_focus.get(eid), cand_focus.get(eid)) for eid in sorted(cand_g.focus_entity_ids()) if live_focus.get(eid) != cand_focus.get(eid)]
+    sw_dig = canonical_sha256({"w": repr(proposal.switch_witness), "r": list(proposal.regime_sig)})
+    if proposal.edit_kind == "rewire_principal":
+        for eid, old_p, new_p in switched_ents:
+            if isinstance(proposal.switch_witness, dict) and not _verify_switch_evidence(proposal.switch_witness, new_p)[0]:
+                return CommitOutcome("Rejected", f"GATE_ANTIPINGPONG_NOISE_WOBBLE:{eid}:{old_p}->{new_p}", v0)
+            same_rev = any(rec.entity_id == eid and rec.regime_sig == proposal.regime_sig and rec.from_principal == new_p and rec.to_principal == old_p for rec in live.switch_history)
+            if same_rev and ((not _verify_switch_evidence(proposal.switch_witness, new_p)[0]) or any(rec.entity_id == eid and rec.regime_sig == proposal.regime_sig and rec.witness_digest == sw_dig for rec in live.switch_history)):
+                return CommitOutcome("Rejected", f"GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE:{eid}:{old_p}->{new_p}", v0)
+    elif proposal.edit_kind == "compile_principal_law":
+        dyn_laws = [n.principal_law for n in cand_g.nodes if n.principal_law is not None] + [p.principal_law for p in cand_g.packages if p.principal_law is not None]
+        if not any(len({r.principal_id for r in pl.rules if r.principal_id is not None}) >= 2 for pl in dyn_laws):
+            return CommitOutcome("Rejected", "GATE_DYNLAW_TRIVIAL", v0)
+        if not proposal.switch_witness:
+            return CommitOutcome("Rejected", "GATE_DYNLAW_NO_IMPOSSIBILITY_WITNESS", v0)
+    # Gate 3: Hot Handoff + In-Flight Packet Preservation + Distinguishable State Check
     compat_per_node: List[Tuple[str, Tuple[int, ...]]] = []
     for nid in sorted(cand_sched):
         if nid in live.compatible_buckets:
@@ -255,11 +336,6 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
             if not (0 <= b < cand_g.node(nid).num_buckets):
                 return CommitOutcome("Rejected", f"GATE3_INVALID_BUCKET:{nid}:{b}", v0)
         compat_per_node.append((nid, new_bks))
-    live_bufs = live.snapshot.buffer_map()
-    live_ch_map = {ch.channel_id: ch for ch in live.graph.channels}
-    cand_ch_map = {ch.channel_id: ch for ch in cand_channels}
-    cand_rec_map = cand_g.receiver_map()
-    cand_sched_set = set(cand_sched)
     handoff_bufs: List[InFlightPacket] = []
     handoff_drain: List[InFlightPacket] = list(live.snapshot.draining)
     for cid, pkt in sorted(live_bufs.items()):
@@ -276,7 +352,6 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
                 return CommitOutcome("Rejected", f"GATE3_DROPPED_INFLIGHT_DEST:{cid}:{pkt.dest_id}", v0)
             handoff_drain.append(pkt_full)
     combos = list(itertools.product(*(x[1] for x in compat_per_node)))
-    cand_focus_t = tuple((nid, cand_focus.get(nid)) for nid in sorted(cand_sched))
     if len(combos) > 1:
         def _snap_key(s: Snapshot) -> Any:
             return (
@@ -335,4 +410,7 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
             live.immutable_digests[tc.contract_id] = _contract_digest(tc)
     if proposal.old_contracts:
         live.old_contracts = tuple(tc for tc in old_map.values() if not tc.contract_id.startswith("drain_"))
+    if proposal.edit_kind == "rewire_principal":
+        for eid, old_p, new_p in switched_ents:
+            live.switch_history.append(SwitchRecord(eid, live.snapshot.tick_idx, old_p, new_p, proposal.regime_sig, sw_dig))
     return CommitOutcome("Committed", "OK", cand_g.version, fin_snap)

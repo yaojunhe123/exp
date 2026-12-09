@@ -1,5 +1,167 @@
 {
   "per_seed": {
+    "dynamic_principal": [
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9650,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9651,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9652,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9653,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9654,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9655,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9656,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9657,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9658,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9659,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9660,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9661,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9662,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9663,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9664,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9665,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9666,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9667,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 12120,
+        "seed": 9668,
+        "stream_ok": 1
+      },
+      {
+        "antipingpong_ok": 1,
+        "fixed_imp_ok": 1,
+        "ok": 1,
+        "ops": 27760,
+        "seed": 9669,
+        "stream_ok": 1
+      }
+    ],
     "equal_pole": [
       {
         "ok": 1,
@@ -202,6 +364,188 @@
         "r2_ok": 1,
         "r3_ok": 1,
         "seed": 9509
+      }
+    ],
+    "packaging": [
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 29340,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9600,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 12144,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9601,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 11544,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9602,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 31416,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9603,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 26640,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9604,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 7044,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9605,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 11544,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9606,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 56616,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9607,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 15768,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9608,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 30240,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9609,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 7044,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9610,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 7644,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9611,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 48168,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9612,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 13344,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9613,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 12144,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9614,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 12144,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9615,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 46680,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9616,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 7644,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9617,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 11544,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9618,
+        "trace_ok": 1
+      },
+      {
+        "focus_ok": 1,
+        "ok": 1,
+        "ops": 7044,
+        "recursive_ok": 1,
+        "repair_ok": 1,
+        "seed": 9619,
+        "trace_ok": 1
       }
     ],
     "readout": [
@@ -956,12 +1300,20 @@
   "summary": {
     "audit": {
       "clunity_min_files": 6,
-      "clunity_min_lines": 2375,
-      "compression_ratio_per_1000": 4713,
+      "clunity_min_lines": 2839,
+      "compression_ratio_per_1000": 3943,
       "float_consts": 0,
       "float_names": 0,
       "legacy_v2_lines": 11193,
       "mode_switches": 0
+    },
+    "dynamic_principal": {
+      "alternating_stream_solved": 20,
+      "antipingpong_solved": 20,
+      "fixed_impossibility_verified": 20,
+      "median_ops": 27760,
+      "seeds": 20,
+      "solved": 20
     },
     "equal_pole_nullspace": {
       "median_ops": 2178,
@@ -973,6 +1325,15 @@
       "median_ops": 3624,
       "seeds": 10,
       "solved": 10
+    },
+    "packaging": {
+      "focus_discovery_solved": 20,
+      "local_repair_solved": 20,
+      "median_ops": 12144,
+      "recursive_pkg_solved": 20,
+      "seeds": 20,
+      "solved": 20,
+      "trace_equiv_solved": 20
     },
     "readout": {
       "grow_xor3_solved": 20,

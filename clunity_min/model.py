@@ -165,6 +165,32 @@ class FactoredTransition:
             new_coords.append(rmap.get((coords[idx], action, cond_vals), rmap.get((coords[idx], action, ()), coords[idx])))
         return self.encode(new_coords)
 @dataclass(frozen=True)
+class PrincipalRule:
+    regime_key: Tuple[int, ...]; principal_id: Optional[str]
+    def to_json(self) -> Dict[str, Any]:
+        return {"k": list(self.regime_key), "p": self.principal_id}
+@dataclass(frozen=True)
+class PrincipalLaw:
+    """Regime-conditioned dynamic principal selector `focus_t(A)` selecting <= 1 active principal per tick."""
+    regime_conds: Tuple[InputCondSpec, ...] = (); rules: Tuple[PrincipalRule, ...] = ()
+    default_principal: Optional[str] = None; use_bucket: bool = False
+    def select(self, q: Optional[int], cond_vals: Tuple[int, ...]) -> Optional[str]:
+        key = ((q if q is not None else 0),) + cond_vals if self.use_bucket else cond_vals
+        for r in self.rules:
+            if r.regime_key == key: return r.principal_id
+        return self.default_principal
+    def referenced_principals(self) -> Tuple[str, ...]:
+        ps = [r.principal_id for r in self.rules if r.principal_id is not None]
+        if self.default_principal is not None: ps.append(self.default_principal)
+        return tuple(sorted(set(ps)))
+    def to_json(self) -> Dict[str, Any]:
+        return {"c": [[ic.port_id, ic.op, ic.threshold] for ic in self.regime_conds], "d": self.default_principal,
+                "r": [r.to_json() for r in self.rules], "ub": 1 if self.use_bucket else 0}
+@dataclass(frozen=True)
+class SwitchRecord:
+    entity_id: str; tick_idx: int; from_principal: Optional[str]; to_principal: Optional[str]
+    regime_sig: Tuple[int, ...]; witness_digest: str
+@dataclass(frozen=True)
 class Node:
     node_id: str
     num_buckets: int = 1
@@ -180,6 +206,7 @@ class Node:
     factored_transition: Optional[FactoredTransition] = None
     candidate_principals: Tuple[str, ...] = ()
     action_source: Optional[str] = None
+    principal_law: Optional[PrincipalLaw] = None
     def output_map(self) -> Dict[str, PortReadout]:
         return {r.field_name: r for r in self.outputs}
     def next_bucket(self, q: int, action: str, cond_vals: Tuple[int, ...]) -> int:
@@ -206,25 +233,73 @@ class Receiver:
     slot_caps: Mapping[str, Tuple[int, int]]
     stress_caps: Mapping[str, int] = field(default_factory=dict)
 @dataclass(frozen=True)
+class PackageInput:
+    port_id: str; target_id: str; target_port: str; principal_bound: bool = False
+    def to_json(self) -> Dict[str, Any]:
+        return {"pbound": 1 if self.principal_bound else 0, "pid": self.port_id, "tid": self.target_id, "tport": self.target_port}
+@dataclass(frozen=True)
+class PackageOutput:
+    field_name: str; source_id: str; source_field: str
+    def to_json(self) -> Dict[str, Any]:
+        return {"fname": self.field_name, "sf": self.source_field, "sid": self.source_id}
+@dataclass(frozen=True)
+class Package:
+    """Recursive upward-packaged CLUnity entity wrapping child nodes or sub-packages with explicit boundary ports."""
+    package_id: str; members: Tuple[str, ...]
+    input_bindings: Tuple[PackageInput, ...] = (); output_bindings: Tuple[PackageOutput, ...] = ()
+    action_targets: Tuple[str, ...] = (); candidate_principals: Tuple[str, ...] = (); contract_ids: Tuple[str, ...] = ()
+    principal_law: Optional[PrincipalLaw] = None
+    def to_json(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"atgts": list(self.action_targets), "cands": list(self.candidate_principals), "cids": list(self.contract_ids),
+                "ins": [i.to_json() for i in sorted(self.input_bindings, key=lambda x: (x.port_id, x.target_id, x.target_port))],
+                "members": list(self.members), "outs": [o.to_json() for o in sorted(self.output_bindings, key=lambda x: x.field_name)], "pid": self.package_id}
+        if self.principal_law is not None: d["plaw"] = self.principal_law.to_json()
+        return d
+@dataclass(frozen=True)
 class Graph:
-    version: int
-    nodes: Tuple[Node, ...]
-    channels: Tuple[Channel, ...]
-    receivers: Tuple[Receiver, ...]
-    def node_ids(self) -> Tuple[str, ...]:
-        return tuple(n.node_id for n in self.nodes)
+    version: int; nodes: Tuple[Node, ...]; channels: Tuple[Channel, ...]; receivers: Tuple[Receiver, ...]; packages: Tuple[Package, ...] = ()
+    def node_ids(self) -> Tuple[str, ...]: return tuple(n.node_id for n in self.nodes)
     def node(self, nid: str) -> Node:
         for n in self.nodes:
-            if n.node_id == nid:
-                return n
+            if n.node_id == nid: return n
         raise KeyError(f"Unknown node {nid!r}")
+    def package_ids(self) -> Tuple[str, ...]: return tuple(p.package_id for p in self.packages)
+    def package(self, pid: str) -> Package:
+        for p in self.packages:
+            if p.package_id == pid: return p
+        raise KeyError(f"Unknown package {pid!r}")
+    def package_map(self) -> Dict[str, Package]: return {p.package_id: p for p in self.packages}
+    def focus_entity_ids(self) -> Tuple[str, ...]: return tuple(sorted(set(self.node_ids()) | set(self.package_ids())))
+    def parent_map(self) -> Dict[str, str]: return {mid: p.package_id for p in self.packages for mid in p.members}
+    def atomic_members(self, entity_id: str, _seen: Optional[Tuple[str, ...]] = None) -> Tuple[str, ...]:
+        if entity_id in set(self.node_ids()): return (entity_id,)
+        seen = _seen or ()
+        if entity_id in seen: raise ValueError(f"PACKAGE_CYCLE:{entity_id}")
+        pkg, atoms = self.package(entity_id), []
+        for mid in pkg.members: atoms.extend(self.atomic_members(mid, seen + (entity_id,)))
+        return tuple(sorted(set(atoms)))
+    def resolve_target(self, target_spec: str) -> Tuple[str, Tuple[str, ...]]:
+        if "/" not in target_spec: return target_spec, self.atomic_members(target_spec)
+        parts = target_spec.split("/")
+        if any(not p for p in parts): raise ValueError(f"Invalid hierarchical target path: {target_spec!r}")
+        pmap, cur = self.package_map(), parts[0]
+        if cur not in pmap: raise KeyError(f"Unknown root package {cur!r} in {target_spec!r}")
+        for nxt in parts[1:]:
+            if nxt not in pmap[cur].members: raise ValueError(f"{nxt!r} is not a member of {cur!r} in {target_spec!r}")
+            cur = nxt
+        return cur, self.atomic_members(cur)
+    def add_members_to_parent(self, existing_member: str, extra_members: Sequence[str]) -> Tuple[Package, ...]:
+        parent_id = self.parent_map().get(existing_member)
+        if parent_id is None or not extra_members: return self.packages
+        extras = [m for m in extra_members if m]
+        return tuple(Package(p.package_id, tuple(sorted(set(p.members) | set(extras))), p.input_bindings, p.output_bindings, tuple(sorted(set(p.action_targets) | set(extras))), p.candidate_principals, p.contract_ids, p.principal_law) if p.package_id == parent_id else p for p in self.packages)
     def receiver_map(self) -> Dict[str, Receiver]:
         return {r.receiver_id: r for r in self.receivers}
     def replace_node(self, new_node: Node, new_version: Optional[int] = None) -> Graph:
         v = self.version + 1 if new_version is None else new_version
-        return Graph(v, tuple(new_node if n.node_id == new_node.node_id else n for n in self.nodes), self.channels, self.receivers)
+        return Graph(v, tuple(new_node if n.node_id == new_node.node_id else n for n in self.nodes), self.channels, self.receivers, self.packages)
     def to_json(self) -> Dict[str, Any]:
-        return {
+        doc: Dict[str, Any] = {
             "channels": [
                 {"channel_id": c.channel_id, "delay": c.delay, "dest_id": c.dest_id, "dest_is_external": 1 if c.dest_is_external else 0,
                  "dest_slot": c.dest_slot, "immutable_old": 1 if c.immutable_old else 0,
@@ -233,14 +308,18 @@ class Graph:
                 for c in sorted(self.channels, key=lambda x: x.channel_id)
             ],
             "nodes": [
-                {"actions": list(n.actions), "bias": [b.to_json() for b in n.bias], "candidate_principals": list(n.candidate_principals),
-                 "capacity_limit": n.capacity_limit, "factored_sizes": list(n.factored_transition.factor_sizes) if n.factored_transition else None,
-                 "init_bucket": n.init_bucket, "node_id": n.node_id, "num_buckets": n.num_buckets, "outputs": [o.to_json() for o in n.outputs],
-                 "transitions": [[q, a, list(cv), qn] for q, a, cv, qn in n.transitions], "weights": [[w.to_json() for w in row] for row in n.weights]}
+                {**{"actions": list(n.actions), "bias": [b.to_json() for b in n.bias], "candidate_principals": list(n.candidate_principals),
+                    "capacity_limit": n.capacity_limit, "factored_sizes": list(n.factored_transition.factor_sizes) if n.factored_transition else None,
+                    "init_bucket": n.init_bucket, "node_id": n.node_id, "num_buckets": n.num_buckets, "outputs": [o.to_json() for o in n.outputs],
+                    "transitions": [[q, a, list(cv), qn] for q, a, cv, qn in n.transitions], "weights": [[w.to_json() for w in row] for row in n.weights]},
+                 **({"plaw": n.principal_law.to_json()} if n.principal_law is not None else {})}
                 for n in sorted(self.nodes, key=lambda x: x.node_id)
             ],
             "version": self.version,
         }
+        if self.packages:
+            doc["packages"] = [p.to_json() for p in sorted(self.packages, key=lambda x: x.package_id)]
+        return doc
     def semantic_digest(self) -> str:
         return canonical_sha256(self.to_json())
 @dataclass(frozen=True)
@@ -275,7 +354,7 @@ def make_snapshot(graph: Graph, focus: Optional[Mapping[str, Optional[str]]] = N
     fmap = focus or {}
     sorted_nids = sorted(graph.node_ids())
     bks = tuple((nid, graph.node(nid).init_bucket) for nid in sorted_nids)
-    fcs = tuple((nid, fmap.get(nid, None)) for nid in sorted_nids)
+    fcs = tuple((eid, fmap.get(eid, None)) for eid in sorted(graph.focus_entity_ids()))
     init_bufs = tuple(InFlightPacket(ch.channel_id, ch.source_id, ch.dest_id, 0, ch.init_value, graph.version, ch.dest_slot, ch.dest_is_external, ch.immutable_old)
                       for ch in sorted(graph.channels, key=lambda x: x.channel_id) if ch.delay == 1 and ch.init_value is not None)
     return Snapshot(graph.version, 0, 0, bks, fcs, init_bufs, ())
@@ -355,3 +434,5 @@ class Proposal:
     receipt_uids: Tuple[str, ...]
     state_migration: Tuple[Tuple[str, Tuple[Tuple[int, int], ...]], ...]
     edit_kind: str
+    regime_sig: Tuple[int, ...] = ()
+    switch_witness: Any = None

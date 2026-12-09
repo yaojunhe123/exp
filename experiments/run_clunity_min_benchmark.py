@@ -26,18 +26,23 @@ from clunity_min import (
     ContractCase,
     Frame,
     Graph,
+    InputCondSpec,
     InputPort,
     LiveSystem,
     Node,
     OracleAuthority,
     PortReadout,
+    Proposal,
     Receiver,
     RevisionBudget,
+    Snapshot,
     SupervisionTarget,
     TaskContract,
     UnifiedBrain,
     assert_no_floats,
     canonical_sha256,
+    check_and_commit,
+    detect_same_visible_conflict,
     make_snapshot,
     round_div,
     step_graph,
@@ -414,6 +419,120 @@ def _run_lifelong_seed(idx: int) -> Dict[str, Any]:
     return {"seed": seed, "ok": int(ok), "r2_ok": int(o2.status == "Committed"), "r3_ok": int(o3.status == "Committed"), "drain_ok": int(dm4.get(("OLD_RX", "v")) == 3), "ops": o2.training_ops + o3.training_ops}
 
 
+def _run_packaging_seed(idx: int) -> Dict[str, Any]:
+    seed = 9600 + idx
+    rng = random.Random(seed)
+    brain = UnifiedBrain()
+    oracle = OracleAuthority(f"pk_{seed}")
+    gain = rng.choice([2, 3])
+    mult = rng.choice([2, 3])
+    true_src = rng.choice(["C1", "C2"])
+    v_steps = rng.choice([1, 2])
+    v_nd = Node("V", 4, 4, 0, ("ADV", "HOLD"), (InputPort("x", 0, 8, optional=True),), tuple(Bipolar(q, 0) for q in range(4)), tuple((Bipolar(0, 0),) for _ in range(4)), (PortReadout("v_out", "scalar", 1, -1, 0, immutable_old=True),), transitions=tuple((q, a, (), (q + 1) % 4 if a == "ADV" else q) for q in range(4) for a in ("ADV", "HOLD")))
+    w_nd = Node("W", 5, 5, 0, ("STEP", "HOLD"), (InputPort("v_in", 0, 8, accepts_external=False), InputPort("x_ext", 0, 8, optional=True), InputPort("p_in", 0, 16, optional=True)), tuple(Bipolar(q, 0) for q in range(5)), tuple((Bipolar(1, 0), Bipolar(0, 0), Bipolar(0, 0)) for _ in range(5)), (PortReadout("old_out", "scalar", 1, -1, 0, immutable_old=True), PortReadout("new_out", "scalar", 1, -1, 0, learnable=True)), transitions=tuple((q, a, (), (q + 1) % 5 if a == "STEP" else q) for q in range(5) for a in ("STEP", "HOLD")))
+    z_nd = Node("Z", 3, 4, 0, ("STEP", "HOLD"), (InputPort("w_in", -16, 16, accepts_external=False),), (Bipolar(1, 0), Bipolar(2, 0), Bipolar(0, 0)), tuple((Bipolar(1, 0),) for _ in range(3)), (PortReadout("z_out", "scalar", 1, -1, 0, learnable=True),), transitions=tuple((q, a, (), (q + 1) % 3 if a == "STEP" else q) for q in range(3) for a in ("STEP", "HOLD")))
+    chs = (Channel("ch_vw", "V", "v_out", "W", "v_in", delay=0), Channel("ch_wb_old", "W", "old_out", "B", "old_y", delay=1, dest_is_external=True, init_value=0, immutable_old=True), Channel("ch_wb_new", "W", "new_out", "B", "new_y", delay=0, dest_is_external=True))
+    g0 = Graph(1, (v_nd, w_nd), chs, (Receiver("B", {"old_y": (-128, 128), "new_y": (-256, 256)}),))
+    old_cases = tuple(ContractCase(f"o_{qv}_{qw}", (("V", qv), ("W", qw)), (Frame(actions={"V": "HOLD", "W": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}}), Frame(actions={"V": "HOLD", "W": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}})), "B", "old_y", (0, qv + qw)) for qv in range(4) for qw in range(5))
+    old_ct = TaskContract("old_vwb", "B", "old_y", old_cases, immutable_old=True)
+    lref, lpkg = LiveSystem(g0, make_snapshot(g0), oracle, old_contracts=(old_ct,)), LiveSystem(g0, make_snapshot(g0), oracle, old_contracts=(old_ct,))
+    for _ in range(v_steps):
+        fr = Frame(actions={"V": "ADV", "W": "STEP"})
+        lref.step_live(fr); lpkg.step_live(fr)
+    po = brain.package_subgraph(lpkg, ("V", "W"), "U", _issue(oracle, lpkg, "pk_u", "B", "new_y"), principal_port="p_in", principal_target=("W", "p_in"), candidate_principals=("C1", "C2"), contract_ids=("old_vwb",))
+    trace_ok = (po.status == "Committed" and lpkg.snapshot.focus_map()["U"] is None and lpkg.graph.node("V").num_buckets == 4 and lpkg.graph.node("W").num_buckets == 5)
+    for r_fr, p_fr in (
+        (Frame(actions={"V": "ADV", "W": "STEP"}), Frame(actions={"V": "ADV", "W": "STEP"})),
+        (Frame(actions={"V": "HOLD", "W": "STEP"}), Frame(actions={"U/V": "HOLD", "U/W": "STEP"})),
+        (Frame(actions={"V": "ADV", "W": "HOLD"}), Frame(actions={"U": "HOLD", "U/V": "ADV"})),
+        (Frame(actions={"V": "ADV", "W": "HOLD"}), Frame(actions={"V": "ADV", "W": "HOLD"})),
+        (Frame(actions={"V": "HOLD", "W": "STEP"}), Frame(actions={"U/V": "HOLD", "U/W": "STEP"})),
+        (Frame(actions={"V": "HOLD", "W": "HOLD"}), Frame(actions={"U": "HOLD"})),
+    ):
+        rr, rp = lref.step_live(r_fr), lpkg.step_live(p_fr)
+        trace_ok = trace_ok and (rr.slot_deliveries == rp.slot_deliveries) and (rr.snapshot_next.buckets == rp.snapshot_next.buckets)
+    s1 = lpkg.snapshot
+    qv1, qw1 = s1.bucket_map()["V"], s1.bucket_map()["W"]
+    qv1_alt = (qv1 + 1) % 4
+    s1_alt = Snapshot(s1.version, s1.tick_idx, s1.live_step_seq, (("V", qv1_alt), ("W", qw1)), s1.focus, s1.buffers, s1.draining)
+    frh = Frame(actions={"U": "HOLD"})
+    ep_rep = (
+        (s1, (frh, frh), (SupervisionTarget(0, "B", "new_y", mult * (qv1 + qw1)), SupervisionTarget(1, "B", "old_y", qv1 + qw1, is_old=True))),
+        (s1_alt, (frh, frh), (SupervisionTarget(0, "B", "new_y", mult * (qv1_alt + qw1)), SupervisionTarget(1, "B", "old_y", qv1_alt + qw1, is_old=True))),
+    )
+    rep = brain.revise_and_commit(lpkg, target_node="U/W", episodes=ep_rep, new_contract=TaskContract("rep", "B", "new_y", (ContractCase("r0", s1.buckets, (frh,), "B", "new_y", (mult * (qv1 + qw1),), s1.focus),)), receipt_uids=_issue(oracle, lpkg, "rep", "B", "new_y"), budget=RevisionBudget(max_param=4, n_epochs=100, n_restarts=2, learner_seed=idx + 1))
+    repair_ok = (rep.status == "Committed" and lpkg.graph.node("V") == g0.node("V"))
+    s2 = lpkg.snapshot
+    qv2, qw2 = s2.bucket_map()["V"], s2.bucket_map()["W"]
+    qv2_alt = (qv2 + 1) % 4
+    s2_alt = Snapshot(s2.version, s2.tick_idx, s2.live_step_seq, (("V", qv2_alt), ("W", qw2)), s2.focus, s2.buffers, s2.draining)
+    frc0 = Frame(actions={"U": "HOLD"}, env_readings={"C1": {"val": 0}, "C2": {"val": 0}})
+    ep_f = tuple((s2, (Frame(actions={"U": "HOLD"}, env_readings={"C1": {"val": cv if true_src == "C1" else 2}, "C2": {"val": cv if true_src == "C2" else 2}}),), (SupervisionTarget(0, "B", "new_y", mult * (qv2 + qw2 + gain * cv)),)) for cv in (1, 3)) + (
+        (s2, (frc0, frh), (SupervisionTarget(1, "B", "old_y", qv2 + qw2, is_old=True),)),
+        (s2_alt, (frc0, frh), (SupervisionTarget(1, "B", "old_y", qv2_alt + qw2, is_old=True),)),
+    )
+    ct_f = TaskContract("foc", "B", "new_y", tuple(ContractCase(f"fc{i}", s2.buckets, (fr,), "B", "new_y", (tgs[0].target_value,), s2.focus) for i, (_s, (fr,), tgs) in enumerate(ep_f[:2])))
+    foc = brain.revise_and_commit(lpkg, target_node="U", trainable_nodes=("U/W",), episodes=ep_f, new_contract=ct_f, receipt_uids=_issue(oracle, lpkg, "foc", "B", "new_y"), candidate_principals=("C1", "C2"), probe_principal_fn=lambda src, a, b: (mult * gain * a, mult * gain * b) if src == true_src else (10, 10), budget=RevisionBudget(max_param=8, n_epochs=120, n_restarts=3, learner_seed=idx + 1))
+    focus_ok = (foc.status == "Committed" and foc.edit_kind == "rewire_principal" and lpkg.snapshot.focus_map()["U"] == true_src)
+    gz = Graph(1, (v_nd, w_nd, z_nd), chs + (Channel("ch_wz", "W", "new_out", "Z", "w_in", delay=0), Channel("ch_zb", "Z", "z_out", "B", "z_y", delay=0, dest_is_external=True)), (Receiver("B", {"old_y": (-128, 128), "new_y": (-256, 256), "z_y": (-256, 256)}),))
+    lz_ref, lz_rec = LiveSystem(gz, make_snapshot(gz), oracle), LiveSystem(gz, make_snapshot(gz), oracle)
+    lz_ref.step_live(Frame(actions={"V": "ADV", "W": "STEP", "Z": "STEP"})); lz_rec.step_live(Frame(actions={"V": "ADV", "W": "STEP", "Z": "STEP"}))
+    p1 = brain.package_subgraph(lz_rec, ("V", "W"), "U", _issue(oracle, lz_rec, "p1", "B", "new_y"))
+    p2 = brain.package_subgraph(lz_rec, ("U", "Z"), "U2", _issue(oracle, lz_rec, "p2", "B", "new_y"))
+    rec_ok = (p1.status == "Committed" and p2.status == "Committed" and lz_rec.step_live(Frame(actions={"U2": "HOLD"})).slot_deliveries == lz_ref.step_live(Frame(actions={"V": "HOLD", "W": "HOLD", "Z": "HOLD"})).slot_deliveries)
+    return {"seed": seed, "trace_ok": int(trace_ok), "repair_ok": int(repair_ok), "focus_ok": int(focus_ok), "recursive_ok": int(rec_ok), "ok": int(trace_ok and repair_ok and focus_ok and rec_ok), "ops": rep.training_ops + foc.training_ops}
+
+
+def _run_dynamic_principal_seed(idx: int) -> Dict[str, Any]:
+    seed = 9650 + idx
+    rng = random.Random(seed)
+    brain = UnifiedBrain()
+    oracle = OracleAuthority(f"dp_{seed}")
+    gain = rng.choice([2, 3])
+    p0_name, p1_name = ("B", "C") if rng.randint(0, 1) == 0 else ("C", "B")
+    g0 = Graph(1, (Node("A", 1, 4, 0, ("STEP",), (InputPort("ctx", 0, 2), InputPort("x", 0, 8), InputPort("p_in", 0, 16, optional=True)), (Bipolar(0, 0),), ((Bipolar(0, 0), Bipolar(1, 0), Bipolar(0, 0)),), (PortReadout("old_out", "scalar", 1, -1, 0, immutable_old=True), PortReadout("new_out", "scalar", 1, -1, 0, learnable=True)), candidate_principals=("B", "C")),),
+               (Channel("ch_p", "__PRINCIPAL__", "val", "A", "p_in", 0, True, False, True), Channel("ch_old", "A", "old_out", "OUT_OLD", "v", 1, False, True, False, 0, True), Channel("ch_new", "A", "new_out", "OUT_NEW", "v", 0, False, True, False)),
+               (Receiver("OUT_OLD", {"v": (-256, 256)}), Receiver("OUT_NEW", {"v": (-256, 256)})))
+    old_ct = TaskContract("old_a", "OUT_OLD", "v", tuple(ContractCase(f"oa_{c}_{x}", (("A", 0),), (Frame(external_inputs={"A": {"ctx": c, "x": x}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": c, "x": x}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), "OUT_OLD", "v", (0, x)) for c in (0, 1) for x in (1, 3)), immutable_old=True)
+    # 1. Anti-ping-pong: noise wobble + same-regime un-evidenced reversal rejected; alternating-regime B->C->B accepted
+    l_ap = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+    r_noise = check_and_commit(l_ap, Proposal("n", 1, "n", g0, (("A", "C"),), (), (), _issue(oracle, l_ap, "n", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), {"source": "C", "delta": 1, "noise_floor": 2}))
+    r_bc0 = check_and_commit(l_ap, Proposal("bc0", l_ap.graph.version, "bc0", g0, (("A", "C"),), (), (), _issue(oracle, l_ap, "bc", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), {"source": "C", "delta": 8, "noise_floor": 2, "t": 1}))
+    r_rev_bad = check_and_commit(l_ap, Proposal("cbb", l_ap.graph.version, "cbb", g0, (("A", "B"),), (), (), _issue(oracle, l_ap, "cb", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), None))
+    r_rev_ok = check_and_commit(l_ap, Proposal("cb1", l_ap.graph.version, "cb1", g0, (("A", "B"),), (), (), _issue(oracle, l_ap, "cb1", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (1,), {"source": "B", "delta": 8, "noise_floor": 2, "t": 2}))
+    ap_ok = ("GATE_ANTIPINGPONG_NOISE_WOBBLE" in r_noise.reason and r_bc0.status == "Committed" and "GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE" in r_rev_bad.reason and r_rev_ok.status == "Committed")
+    # 2. Fixed-principal impossibility + higher-order PrincipalLaw compilation + 6-tick B<->C live alternating stream
+    l_dl = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+    s0 = l_dl.snapshot
+    ep_d = (
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={p0_name: {"val": 1}, p1_name: {"val": 2}}),), (SupervisionTarget(0, "OUT_NEW", "v", 1 + gain),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={p0_name: {"val": 3}, p1_name: {"val": 2}}),), (SupervisionTarget(0, "OUT_NEW", "v", 1 + 3 * gain),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={p0_name: {"val": 2}, p1_name: {"val": 1}}),), (SupervisionTarget(0, "OUT_NEW", "v", 2 + gain),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={p0_name: {"val": 2}, p1_name: {"val": 3}}),), (SupervisionTarget(0, "OUT_NEW", "v", 2 + 3 * gain),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 2, is_old=True),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 3, is_old=True),)),
+        (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 4, is_old=True),)),
+    )
+    ep_c = tuple((Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, (("A", "C"),), s.buffers, s.draining), frs, tgs) for s, frs, tgs in ep_d)
+    imp_ok = (detect_same_visible_conflict(g0, ep_d, "A") is not None and detect_same_visible_conflict(g0, ep_c, "A") is not None)
+    ct_d = TaskContract("dl", "OUT_NEW", "v", tuple(ContractCase(f"dc{i}", s0.buckets, (fr,), "OUT_NEW", "v", (tgs[0].target_value,), s0.focus) for i, (_s, (fr,), tgs) in enumerate(ep_d[:4])))
+    out = brain.revise_and_commit(l_dl, target_node="A", episodes=ep_d, new_contract=ct_d, receipt_uids=_issue(oracle, l_dl, "dl", "OUT_NEW", "v"), candidate_principals=("B", "C"), regime_conds=(InputCondSpec("ctx", "exact_net"),), probe_regime_fn=lambda rk, src, a, b: (gain * a, gain * b) if ((rk == (0,) and src == p0_name) or (rk == (1,) and src == p1_name)) else (5, 5), noise_floor=1, budget=RevisionBudget(max_param=8, n_epochs=140, n_restarts=4, learner_seed=idx + 1))
+    stream_ok = (out.status == "Committed" and out.edit_kind == "compile_principal_law")
+    prev_old = None
+    foci = []
+    for t_i in range(6):
+        c_v, x_v, b_v, c_r = t_i % 2, 1 + (t_i % 4), 1 + rng.randint(1, 4), 1 + rng.randint(1, 4)
+        sr = l_dl.step_live(Frame(external_inputs={"A": {"ctx": c_v, "x": x_v}}, env_readings={"B": {"val": b_v}, "C": {"val": c_r}}))
+        foci.append(sr.snapshot_next.focus_map()["A"])
+        p_val = b_v if foci[-1] == "B" else c_r
+        stream_ok = stream_ok and (sr.slot_deliveries[("OUT_NEW", "v")] == x_v + gain * p_val) and (prev_old is None or sr.slot_deliveries[("OUT_OLD", "v")] == prev_old)
+        prev_old = x_v + gain * p_val
+    l_dl.step_live(Frame(external_inputs={"A": {"ctx": 1, "x": 6}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
+    sr_o = l_dl.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
+    stream_ok = stream_ok and (sr_o.slot_deliveries[("OUT_OLD", "v")] == 6) and (foci == [p0_name, p1_name, p0_name, p1_name, p0_name, p1_name])
+    return {"seed": seed, "antipingpong_ok": int(ap_ok), "fixed_imp_ok": int(imp_ok), "stream_ok": int(stream_ok), "ok": int(ap_ok and imp_ok and stream_ok), "ops": out.training_ops}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=20)
@@ -436,6 +555,8 @@ def main() -> None:
     s2_res = _map(_run_smooth_2d_seed, n)
     st_res = _map(_run_structure_seed, n)
     lf_res = _map(_run_lifelong_seed, n_lf)
+    pk_res = _map(_run_packaging_seed, n)
+    dp_res = _map(_run_dynamic_principal_seed, n)
 
     summary = {
         "audit": audit,
@@ -487,9 +608,26 @@ def main() -> None:
             "solved": sum(r["ok"] for r in lf_res),
             "median_ops": _median_int([r["ops"] for r in lf_res]),
         },
+        "packaging": {
+            "seeds": n,
+            "solved": sum(r["ok"] for r in pk_res),
+            "trace_equiv_solved": sum(r["trace_ok"] for r in pk_res),
+            "local_repair_solved": sum(r["repair_ok"] for r in pk_res),
+            "focus_discovery_solved": sum(r["focus_ok"] for r in pk_res),
+            "recursive_pkg_solved": sum(r["recursive_ok"] for r in pk_res),
+            "median_ops": _median_int([r["ops"] for r in pk_res]),
+        },
+        "dynamic_principal": {
+            "seeds": n,
+            "solved": sum(r["ok"] for r in dp_res),
+            "antipingpong_solved": sum(r["antipingpong_ok"] for r in dp_res),
+            "fixed_impossibility_verified": sum(r["fixed_imp_ok"] for r in dp_res),
+            "alternating_stream_solved": sum(r["stream_ok"] for r in dp_res),
+            "median_ops": _median_int([r["ops"] for r in dp_res]),
+        },
     }
 
-    metrics_doc = {"summary": summary, "per_seed": {"readout": ro_res, "equal_pole": eq_res, "smooth_1d": s1_res, "smooth_2d": s2_res, "structure": st_res, "lifelong": lf_res}}
+    metrics_doc = {"summary": summary, "per_seed": {"readout": ro_res, "equal_pole": eq_res, "smooth_1d": s1_res, "smooth_2d": s2_res, "structure": st_res, "lifelong": lf_res, "packaging": pk_res, "dynamic_principal": dp_res}}
     profile_doc = {
         "audit": audit,
         "deterministic_ops": {
@@ -498,6 +636,8 @@ def main() -> None:
             "smooth_1d_total_ops": sum(r["ops"] for r in s1_res),
             "smooth_2d_total_ops": sum(r["ops"] for r in s2_res),
             "lifelong_total_ops": sum(r["ops"] for r in lf_res),
+            "packaging_total_ops": sum(r["ops"] for r in pk_res),
+            "dynamic_principal_total_ops": sum(r["ops"] for r in dp_res),
             "m8_total_queries": sum(r["m8_queries"] for r in st_res),
             "k24_total_queries": sum(r["k24_queries"] for r in st_res),
             "k8_total_queries": sum(r["k8_queries"] for r in st_res),
@@ -511,6 +651,8 @@ def main() -> None:
             "smooth_2d": s2_res[0],
             "structure": st_res[0],
             "lifelong": lf_res[0],
+            "packaging": pk_res[0],
+            "dynamic_principal": dp_res[0],
         },
     }
 
