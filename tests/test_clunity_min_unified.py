@@ -1139,9 +1139,9 @@ def test_clunity_min_package_recursive_cross_loop_and_redteam_gates() -> None:
     assert check_and_commit(live_rt, Proposal("rtE_bad", live_rt.graph.version, "rtE_bad", cg_ov, f_ov, (), (), _issue_uid_seq(oracle, live_rt, 21), (("V", ((2, 2),)), ("W", ((2, 2),))), "package_subgraph")).status == "Rejected"
 
 
-def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong() -> None:
-    """Verifies evidence-based anti-ping-pong (`B->C->B` blocked on noise/same regime without fresh evidence, allowed on alternating regimes) and higher-order `PrincipalLaw` on both Node and Package."""
-    from clunity_min import InputCondSpec, Proposal, check_and_commit, detect_same_visible_conflict, diagnose_and_rewire_principal
+def test_clunity_min_switching_stress_mitosis_judge_node_and_anti_ping_pong() -> None:
+    """Verifies anti-ping-pong, switching-stress mitosis spawning homogeneous judge node (`A_SW` / `U_SW`) wired via `__FOCUS__`, upward packaging into `U_SYS`, and nonlinear `XOR2` regime judge."""
+    from clunity_min import Proposal, check_and_commit, detect_same_visible_conflict, diagnose_and_rewire_principal
 
     oracle = OracleAuthority("dyn_plaw")
     g0 = Graph(
@@ -1161,28 +1161,28 @@ def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong()
     )
     old_ct = TaskContract("old_a", "OUT_OLD", "v", old_cases, immutable_old=True)
 
-    # Part A: Anti-ping-pong checks
-    # 1. Noise wobble |y1-y2|=1 <= noise_floor=2 rejected by diagnose_and_rewire_principal AND gate
+    # Part A: Anti-ping-pong checks + bipolar switching stress accumulation
     rw_noise = diagnose_and_rewire_principal(("B", "C"), lambda s, a, b: (10, 11) if s == "C" else (10, 10), noise_floor=2)
     assert (not rw_noise.ok) and rw_noise.obstruction is not None and rw_noise.obstruction.kind == "UNKNOWN"
     live_ap = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
+    assert live_ap.switching_stress("A") == Bipolar(0, 0)
     live_ap.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))  # puts x=4 packet in-flight
     p_noise = Proposal("ap_noise", live_ap.graph.version, "tok_n", g0, (("A", "C"),), (), (), _issue_uid_seq(oracle, live_ap, 1), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness={"source": "C", "delta": 1, "noise_floor": 2})
     assert "GATE_ANTIPINGPONG_NOISE_WOBBLE" in check_and_commit(live_ap, p_noise).reason
 
-    # 2. Valid evidenced switch B -> C on regime (0,), then un-evidenced reversal C -> B on SAME regime (0,) rejected!
     p_bc0 = Proposal("ap_bc0", live_ap.graph.version, "tok_bc0", g0, (("A", "C"),), (), (), _issue_uid_seq(oracle, live_ap, 2), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness={"source": "C", "delta": 8, "noise_floor": 2, "t": 1})
     assert check_and_commit(live_ap, p_bc0).status == "Committed"
+    assert live_ap.switching_stress("A") == Bipolar(1, 0) and live_ap.switching_stress("A").stress == 0
     p_cb_bad = Proposal("ap_cb_bad", live_ap.graph.version, "tok_cb_bad", g0, (("A", "B"),), (), (), _issue_uid_seq(oracle, live_ap, 3), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(0,), switch_witness=None)
     assert "GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE" in check_and_commit(live_ap, p_cb_bad).reason
 
-    # 3. Evidenced reversal C -> B on NEW regime (1,) IS allowed (B -> C -> B) AND preserves in-flight OUT_OLD=4 packet!
     p_cb1 = Proposal("ap_cb1", live_ap.graph.version, "tok_cb1", g0, (("A", "B"),), (), (), _issue_uid_seq(oracle, live_ap, 4), (("A", ((0, 0),)),), "rewire_principal", regime_sig=(1,), switch_witness={"source": "B", "delta": 8, "noise_floor": 2, "t": 2})
     assert check_and_commit(live_ap, p_cb1).status == "Committed"
+    assert live_ap.switching_stress("A") == Bipolar(1, 1) and live_ap.switching_stress("A").stress == 1
     assert live_ap.snapshot.focus_map()["A"] == "B"
     assert live_ap.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})).slot_deliveries[("OUT_OLD", "v")] == 4
 
-    # Part B: Higher-order dynamic PrincipalLaw on atomic Node A (ctx=0 -> B, ctx=1 -> C, x_ext=x, fixed B and fixed C both impossible!)
+    # Part B: Switching-stress mitosis spawns homogeneous judge node A_SW (ctx=0 -> B, ctx=1 -> C), then packages (A_SW, A) -> U_SYS
     live_dyn = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
     s0 = live_dyn.snapshot
     ep_dyn = (
@@ -1190,12 +1190,10 @@ def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong()
         (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 1}}, env_readings={"B": {"val": 3}, "C": {"val": 2}}),), (SupervisionTarget(0, "OUT_NEW", "v", 7),)),
         (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={"B": {"val": 2}, "C": {"val": 1}}),), (SupervisionTarget(0, "OUT_NEW", "v", 4),)),
         (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 2}}, env_readings={"B": {"val": 2}, "C": {"val": 3}}),), (SupervisionTarget(0, "OUT_NEW", "v", 8),)),
-        # Rank-3 ker(J_old) anchors keep bias=0, w_ctx=0, w_x=1 while w_pin learns 2
         (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 2, is_old=True),)),
         (s0, (Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 3, is_old=True),)),
         (s0, (Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"A": {"ctx": 0, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 4, is_old=True),)),
     )
-    # Verify impossibility for BOTH fixed B and fixed C!
     assert detect_same_visible_conflict(g0, ep_dyn, "A").kind == "SAME_VISIBLE_CONFLICT"
     ep_fixed_c = tuple((Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, (("A", "C"),), s.buffers, s.draining), frs, tgs) for s, frs, tgs in ep_dyn)
     assert detect_same_visible_conflict(g0, ep_fixed_c, "A").kind == "SAME_VISIBLE_CONFLICT"
@@ -1214,12 +1212,14 @@ def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong()
         new_contract=ct_dyn,
         receipt_uids=_issue_uid_seq(oracle, live_dyn, 50),
         candidate_principals=("B", "C"),
-        regime_conds=(InputCondSpec("ctx", "exact_net"),),
+        regime_ports=("ctx",),
         probe_regime_fn=lambda rk, src, a, b: ((2 * a, 2 * b) if ((rk == (0,) and src == "B") or (rk == (1,) and src == "C")) else (5, 5)),
         noise_floor=1,
         budget=RevisionBudget(max_param=8, n_epochs=100, n_restarts=2, learner_seed=1),
     )
-    assert dyn_out.status == "Committed" and dyn_out.edit_kind == "compile_principal_law"
+    assert dyn_out.status == "Committed" and dyn_out.edit_kind == "mitosis_switch_judge"
+    assert "A_SW" in live_dyn.graph.node_ids() and live_dyn.graph.node("A_SW").action_source == "A"
+    assert any(c.source_id == "A_SW" and c.dest_id == "A" and c.dest_slot == "__FOCUS__" and c.delay == 0 for c in live_dyn.graph.channels)
 
     stream = ((0, 1, 2, 9), (1, 3, 9, 4), (0, 2, 5, 1), (1, 4, 1, 2), (0, 1, 3, 8), (1, 2, 7, 5))
     seen_foci: List[Optional[str]] = []
@@ -1232,12 +1232,79 @@ def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong()
             p_prev = stream[t - 1][2] if stream[t - 1][0] == 0 else stream[t - 1][3]
             assert sr.slot_deliveries[("OUT_OLD", "v")] == stream[t - 1][1] + 2 * p_prev
     assert seen_foci == ["B", "C", "B", "C", "B", "C"]
-    # Also verify exact old_ct domain (B=0, C=0) preserves OUT_OLD == x after dynamic stream
+    # Verify exact old_ct domain (B=0, C=0) preserves OUT_OLD == x after dynamic stream
     live_dyn.step_live(Frame(external_inputs={"A": {"ctx": 1, "x": 7}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
     sr_old = live_dyn.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
     assert sr_old.slot_deliveries[("OUT_OLD", "v")] == 7
+    # Package (A_SW, A) upward into U_SYS with inherited external input sharing
+    pkg_sys = brain.package_subgraph(live_dyn, ("A_SW", "A"), "U_SYS", _issue_uid_seq(oracle, live_dyn, 55), principal_port="p_in", principal_target=("A", "p_in"), candidate_principals=("B", "C"))
+    assert pkg_sys.status == "Committed" and pkg_sys.edit_kind == "package_subgraph"
+    sr_sys0 = live_dyn.step_live(Frame(external_inputs={"U_SYS": {"ctx": 1, "x": 4}}, env_readings={"B": {"val": 9}, "C": {"val": 5}}))
+    assert sr_sys0.snapshot_next.focus_map()["A"] == "C" and sr_sys0.slot_deliveries[("OUT_NEW", "v")] == 14 and sr_sys0.slot_deliveries[("OUT_OLD", "v")] == 3
+    sr_sys1 = live_dyn.step_live(Frame(external_inputs={"U_SYS": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 6}, "C": {"val": 9}}))
+    assert sr_sys1.snapshot_next.focus_map()["A"] == "B" and sr_sys1.slot_deliveries[("OUT_NEW", "v")] == 14 and sr_sys1.slot_deliveries[("OUT_OLD", "v")] == 14
 
-    # Part C: Dynamic PrincipalLaw compiled directly onto recursive Package U = Package(V, W)
+    # Part C: Nonlinear XOR2 regime judge node (`ctx0 ^ ctx1 == 0 -> B`, `1 -> C`)
+    gx = Graph(
+        1,
+        (Node("AX", 1, 4, 0, ("STEP",), (InputPort("ctx0", 0, 2), InputPort("ctx1", 0, 2), InputPort("x", 0, 8), InputPort("p_in", 0, 16, optional=True)), (Bipolar(0, 0),), ((Bipolar(0, 0), Bipolar(0, 0), Bipolar(1, 0), Bipolar(0, 0)),), (PortReadout("old_out", "scalar", 1, -1, 0, immutable_old=True), PortReadout("new_out", "scalar", 1, -1, 0, learnable=True)), candidate_principals=("B", "C")),),
+        (
+            Channel("ch_px", "__PRINCIPAL__", "val", "AX", "p_in", delay=0, principal_bound=True, source_is_external=True),
+            Channel("ch_ox", "AX", "old_out", "OUT_OLD", "v", delay=1, dest_is_external=True, init_value=0, immutable_old=True),
+            Channel("ch_nx", "AX", "new_out", "OUT_NEW", "v", delay=0, dest_is_external=True),
+        ),
+        (Receiver("OUT_OLD", {"v": (-256, 256)}), Receiver("OUT_NEW", {"v": (-256, 256)})),
+    )
+    old_x = TaskContract(
+        "old_ax",
+        "OUT_OLD",
+        "v",
+        tuple(
+            ContractCase(f"oax_{c0}_{c1}_{xv}", (("AX", 0),), (Frame(external_inputs={"AX": {"ctx0": c0, "ctx1": c1, "x": xv}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"AX": {"ctx0": c0, "ctx1": c1, "x": xv}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), "OUT_OLD", "v", (0, xv))
+            for c0 in (0, 1)
+            for c1 in (0, 1)
+            for xv in (1, 3)
+        ),
+        immutable_old=True,
+    )
+    live_xor = LiveSystem(gx, make_snapshot(gx, focus={"AX": "B"}), oracle, old_contracts=(old_x,))
+    sx = live_xor.snapshot
+    ep_xor = tuple(
+        (
+            sx,
+            (Frame(external_inputs={"AX": {"ctx0": c0, "ctx1": c1, "x": 1 + c0}}, env_readings={"B": {"val": pv if (c0 ^ c1) == 0 else 2}, "C": {"val": pv if (c0 ^ c1) == 1 else 2}}),),
+            (SupervisionTarget(0, "OUT_NEW", "v", (1 + c0) + 2 * pv),),
+        )
+        for c0 in (0, 1)
+        for c1 in (0, 1)
+        for pv in (1, 3)
+    ) + (
+        (sx, (Frame(external_inputs={"AX": {"ctx0": 0, "ctx1": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"AX": {"ctx0": 0, "ctx1": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 2, is_old=True),)),
+        (sx, (Frame(external_inputs={"AX": {"ctx0": 1, "ctx1": 0, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"AX": {"ctx0": 1, "ctx1": 0, "x": 3}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 3, is_old=True),)),
+        (sx, (Frame(external_inputs={"AX": {"ctx0": 0, "ctx1": 1, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"AX": {"ctx0": 0, "ctx1": 1, "x": 4}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 4, is_old=True),)),
+        (sx, (Frame(external_inputs={"AX": {"ctx0": 1, "ctx1": 1, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}), Frame(external_inputs={"AX": {"ctx0": 1, "ctx1": 1, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}})), (SupervisionTarget(1, "OUT_OLD", "v", 2, is_old=True),)),
+    )
+    xor_out = brain.revise_and_commit(
+        live_xor,
+        target_node="AX",
+        episodes=ep_xor,
+        new_contract=None,
+        receipt_uids=_issue_uid_seq(oracle, live_xor, 58),
+        candidate_principals=("B", "C"),
+        regime_ports=("ctx0", "ctx1"),
+        probe_regime_fn=lambda rk, src, a, b: ((2 * a, 2 * b) if (((rk[0] ^ rk[1]) == 0 and src == "B") or ((rk[0] ^ rk[1]) == 1 and src == "C")) else (5, 5)),
+        noise_floor=1,
+        budget=RevisionBudget(max_param=8, n_epochs=140, n_restarts=4, learner_seed=1),
+    )
+    assert xor_out.status == "Committed" and xor_out.edit_kind == "mitosis_switch_judge" and "AX_SW" in live_xor.graph.node_ids()
+    xor_foci = []
+    for c0, c1, bv, cv in ((0, 0, 5, 9), (0, 1, 9, 4), (1, 0, 8, 6), (1, 1, 3, 7)):
+        srx = live_xor.step_live(Frame(external_inputs={"AX": {"ctx0": c0, "ctx1": c1, "x": 2}}, env_readings={"B": {"val": bv}, "C": {"val": cv}}))
+        xor_foci.append(srx.snapshot_next.focus_map()["AX"])
+        assert srx.slot_deliveries[("OUT_NEW", "v")] == 2 + 2 * (bv if (c0 ^ c1) == 0 else cv)
+    assert xor_foci == ["B", "C", "C", "B"]
+
+    # Part D: Switching-stress mitosis on recursive Package U = Package(V, W) spawns member U_SW wired to U.__FOCUS__
     g_p0 = _build_vwb_graph()
     live_pu = LiveSystem(g_p0, make_snapshot(g_p0), oracle)
     assert brain.package_subgraph(live_pu, ("V", "W"), "U", _issue_uid_seq(oracle, live_pu, 60), principal_port="p_in", principal_target=("W", "p_in"), candidate_principals=("C1", "C2")).status == "Committed"
@@ -1256,12 +1323,14 @@ def test_clunity_min_dynamic_principal_law_regime_switching_and_anti_ping_pong()
         new_contract=None,
         receipt_uids=_issue_uid_seq(oracle, live_pu, 61),
         candidate_principals=("C1", "C2"),
-        regime_conds=(InputCondSpec("x_ext", "exact_net"),),
+        regime_ports=("x_ext",),
         probe_regime_fn=lambda rk, src, a, b: ((2 * a, 2 * b) if ((rk == (0,) and src == "C1") or (rk == (1,) and src == "C2")) else (5, 5)),
         noise_floor=1,
         budget=RevisionBudget(max_param=8, n_epochs=100, n_restarts=2, learner_seed=1),
     )
-    assert pu_out.status == "Committed" and pu_out.edit_kind == "compile_principal_law"
+    assert pu_out.status == "Committed" and pu_out.edit_kind == "mitosis_switch_judge"
+    assert "U_SW" in live_pu.graph.node_ids() and "U_SW" in live_pu.graph.package("U").members
+    assert any(c.source_id == "U_SW" and c.dest_id == "U" and c.dest_slot == "__FOCUS__" and c.delay == 0 for c in live_pu.graph.channels)
     u_foci: List[Optional[str]] = []
     for ctx_v, c1v, c2v in ((0, 2, 9), (1, 9, 4), (0, 3, 7), (1, 8, 5)):
         sr_u = live_pu.step_live(Frame(actions={"U": "HOLD"}, external_inputs={"U": {"x_ext": ctx_v}}, env_readings={"C1": {"val": c1v}, "C2": {"val": c2v}}))

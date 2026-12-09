@@ -1,15 +1,15 @@
 {
   "audit": {
     "clunity_min_files": 6,
-    "clunity_min_lines": 2839,
-    "compression_ratio_per_1000": 3943,
+    "clunity_min_lines": 2909,
+    "compression_ratio_per_1000": 3848,
     "float_consts": 0,
     "float_names": 0,
     "legacy_v2_lines": 11193,
     "mode_switches": 0
   },
   "deterministic_ops": {
-    "dynamic_principal_total_ops": 414440,
+    "dynamic_principal_total_ops": 624132,
     "equal_pole_total_ops": 40320,
     "k24_total_queries": 3380,
     "k8_total_queries": 3380,

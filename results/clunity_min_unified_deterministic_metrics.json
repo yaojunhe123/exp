@@ -5,7 +5,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41724,
         "seed": 9650,
         "stream_ok": 1
       },
@@ -13,7 +13,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9651,
         "stream_ok": 1
       },
@@ -21,7 +21,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9652,
         "stream_ok": 1
       },
@@ -29,7 +29,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18336,
         "seed": 9653,
         "stream_ok": 1
       },
@@ -37,7 +37,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9654,
         "stream_ok": 1
       },
@@ -45,7 +45,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9655,
         "stream_ok": 1
       },
@@ -53,7 +53,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41724,
         "seed": 9656,
         "stream_ok": 1
       },
@@ -61,7 +61,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18264,
         "seed": 9657,
         "stream_ok": 1
       },
@@ -69,7 +69,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18336,
         "seed": 9658,
         "stream_ok": 1
       },
@@ -77,7 +77,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18336,
         "seed": 9659,
         "stream_ok": 1
       },
@@ -85,7 +85,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18264,
         "seed": 9660,
         "stream_ok": 1
       },
@@ -93,7 +93,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9661,
         "stream_ok": 1
       },
@@ -101,7 +101,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41724,
         "seed": 9662,
         "stream_ok": 1
       },
@@ -109,7 +109,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18336,
         "seed": 9663,
         "stream_ok": 1
       },
@@ -117,7 +117,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18264,
         "seed": 9664,
         "stream_ok": 1
       },
@@ -125,7 +125,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18264,
         "seed": 9665,
         "stream_ok": 1
       },
@@ -133,7 +133,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41796,
         "seed": 9666,
         "stream_ok": 1
       },
@@ -141,7 +141,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41724,
         "seed": 9667,
         "stream_ok": 1
       },
@@ -149,7 +149,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 12120,
+        "ops": 18336,
         "seed": 9668,
         "stream_ok": 1
       },
@@ -157,7 +157,7 @@
         "antipingpong_ok": 1,
         "fixed_imp_ok": 1,
         "ok": 1,
-        "ops": 27760,
+        "ops": 41724,
         "seed": 9669,
         "stream_ok": 1
       }
@@ -1300,8 +1300,8 @@
   "summary": {
     "audit": {
       "clunity_min_files": 6,
-      "clunity_min_lines": 2839,
-      "compression_ratio_per_1000": 3943,
+      "clunity_min_lines": 2909,
+      "compression_ratio_per_1000": 3848,
       "float_consts": 0,
       "float_names": 0,
       "legacy_v2_lines": 11193,
@@ -1311,7 +1311,7 @@
       "alternating_stream_solved": 20,
       "antipingpong_solved": 20,
       "fixed_impossibility_verified": 20,
-      "median_ops": 27760,
+      "median_ops": 41724,
       "seeds": 20,
       "solved": 20
     },

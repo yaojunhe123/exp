@@ -42,6 +42,14 @@ class LiveSystem:
         self.snapshot = sr.snapshot_next
         self.compatible_buckets = {nid: (b,) for nid, b in self.snapshot.bucket_map().items()}
         return sr
+    def switching_stress(self, entity_id: str) -> Bipolar:
+        counts: Dict[str, int] = {}
+        for rec in self.switch_history:
+            if rec.entity_id == entity_id and rec.to_principal is not None:
+                counts[rec.to_principal] = counts.get(rec.to_principal, 0) + 1
+        if not counts: return BIPOLAR_ZERO
+        vals = sorted(counts.values(), reverse=True)
+        return Bipolar(vals[0], sum(vals[1:]))
 def _replay_case(
     graph: Graph,
     case: ContractCase,
@@ -99,9 +107,12 @@ def _enumerate_boundary_frames(graph: Graph, focus: Mapping[str, Optional[str]],
             ext_choices.append((nid, p.port_id, vals))
     env_choices: List[Tuple[str, str, List[Any]]] = []
     all_chs = list(channels)
-    for ent, plaw in [(n.node_id, n.principal_law) for n in graph.nodes if n.principal_law] + [(p.package_id, p.principal_law) for p in graph.packages if p.principal_law]:
-        for rp in plaw.referenced_principals():
-            all_chs.extend(resolve_schedule_and_channels(graph, {**focus, ent: rp})[1])
+    pkg_map = graph.package_map()
+    for ch in graph.channels:
+        if ch.dest_slot == "__FOCUS__":
+            cands = pkg_map[ch.dest_id].candidate_principals if ch.dest_id in pkg_map else graph.node(ch.dest_id).candidate_principals
+            for rp in cands:
+                all_chs.extend(resolve_schedule_and_channels(graph, {**focus, ch.dest_id: rp})[1])
     dest_bounds: Dict[Tuple[str, str], Tuple[int, int]] = {}
     for ch in all_chs:
         if ch.source_is_external and not ch.dest_is_external:
@@ -315,12 +326,12 @@ def check_and_commit(live: LiveSystem, proposal: Proposal) -> CommitOutcome:
             same_rev = any(rec.entity_id == eid and rec.regime_sig == proposal.regime_sig and rec.from_principal == new_p and rec.to_principal == old_p for rec in live.switch_history)
             if same_rev and ((not _verify_switch_evidence(proposal.switch_witness, new_p)[0]) or any(rec.entity_id == eid and rec.regime_sig == proposal.regime_sig and rec.witness_digest == sw_dig for rec in live.switch_history)):
                 return CommitOutcome("Rejected", f"GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE:{eid}:{old_p}->{new_p}", v0)
-    elif proposal.edit_kind == "compile_principal_law":
-        dyn_laws = [n.principal_law for n in cand_g.nodes if n.principal_law is not None] + [p.principal_law for p in cand_g.packages if p.principal_law is not None]
-        if not any(len({r.principal_id for r in pl.rules if r.principal_id is not None}) >= 2 for pl in dyn_laws):
-            return CommitOutcome("Rejected", "GATE_DYNLAW_TRIVIAL", v0)
+    elif proposal.edit_kind == "mitosis_switch_judge":
+        new_nids = set(cand_g.node_ids()) - set(live.graph.node_ids())
+        if not new_nids or not any(ch.dest_slot == "__FOCUS__" and ch.source_id in new_nids for ch in cand_g.channels):
+            return CommitOutcome("Rejected", "GATE_SWMITOSIS_NO_JUDGE_NODE", v0)
         if not proposal.switch_witness:
-            return CommitOutcome("Rejected", "GATE_DYNLAW_NO_IMPOSSIBILITY_WITNESS", v0)
+            return CommitOutcome("Rejected", "GATE_SWMITOSIS_NO_WITNESS", v0)
     # Gate 3: Hot Handoff + In-Flight Packet Preservation + Distinguishable State Check
     compat_per_node: List[Tuple[str, Tuple[int, ...]]] = []
     for nid in sorted(cand_sched):

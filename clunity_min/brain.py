@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from .gate import CommitOutcome, LiveSystem, check_and_commit
 from .kernel import PullbackReport, SupervisionTarget, detect_same_visible_conflict, resolve_schedule_and_channels, run_pullback_revision
-from .model import ContractCase, Frame, Graph, InFlightPacket, InputCondSpec, Obstruction, Proposal, Snapshot, TaskContract
-from .structure import diagnose_and_rewire_principal, discover_dynamic_principal_law, discover_product_and_mitosis, grow_expressivity_branches, plan_package, refine_quotient_suffix
+from .model import ContractCase, Frame, Graph, InFlightPacket, Obstruction, Proposal, Snapshot, TaskContract
+from .structure import diagnose_and_rewire_principal, discover_product_and_mitosis, discover_switch_mitosis, grow_expressivity_branches, plan_package, refine_quotient_suffix
 @dataclass(frozen=True)
 class RevisionBudget:
     max_param: int = 8
@@ -102,7 +102,7 @@ class UnifiedBrain:
         trainable_nodes: Optional[Sequence[str]] = None,
         candidate_principals: Sequence[str] = (),
         probe_principal_fn: Optional[Callable[[str, int, int], Tuple[int, int]]] = None,
-        regime_conds: Sequence[InputCondSpec] = (),
+        regime_ports: Sequence[str] = (),
         probe_regime_fn: Optional[Callable[[Tuple[int, ...], str, int, int], Tuple[int, int]]] = None,
         noise_floor: int = 0,
         regime_sig: Tuple[int, ...] = (),
@@ -152,20 +152,22 @@ class UnifiedBrain:
                 conflict = Obstruction("EXPRESSIVITY_INSUFFICIENT", target_entity, out.reason)
             else:
                 conflict = pb_rep.obstruction
-        # Step 2: Same-visible conflict with candidate external sources -> Dynamic PrincipalLaw or Causal Principal Rewiring
+        # Step 2: Same-visible conflict with candidate external sources -> Switching-Stress Judge Mitosis or Causal Principal Rewiring
         if conflict is not None and conflict.kind == "SAME_VISIBLE_CONFLICT" and candidate_principals:
-            if regime_conds and probe_regime_fn is not None:
-                dlo = discover_dynamic_principal_law(g0, live.snapshot, target_entity, episodes, candidate_principals, probe_regime_fn, regime_conds, noise_floor=noise_floor, max_probes=max(budget.max_probes, 64))
-                probes_used += dlo.probes_used
-                if dlo.ok and dlo.candidate_graph is not None:
-                    pb_d = run_pullback_revision(dlo.candidate_graph, episodes, trainable_nodes=t_nodes, max_param=budget.max_param, weight_caps=budget.weight_caps, bias_caps=budget.bias_caps, n_epochs=budget.n_epochs, n_restarts=budget.n_restarts, learner_seed=budget.learner_seed, rmse_cap=budget.rmse_cap, max_err_cap=budget.max_err_cap, use_anchor_init=budget.use_anchor_init)
-                    ops_used += pb_d.training_ops
-                    out = _submit_candidate(live, pb_d.candidate_graph, new_contract, receipt_uids, "compile_principal_law", f"{token_prefix}_dlaw", switch_witness=dlo.impossibility_witness)
+            if regime_ports and probe_regime_fn is not None:
+                smo = discover_switch_mitosis(g0, live.snapshot, target_entity, episodes, candidate_principals, probe_regime_fn, regime_ports, prior_switching_stress=live.switching_stress(target_entity), noise_floor=noise_floor, max_probes=max(budget.max_probes, 64), learner_seed=budget.learner_seed)
+                probes_used += smo.probes_used; ops_used += smo.training_ops
+                if smo.ok and smo.candidate_graph is not None and smo.judge_node_id is not None:
+                    sw_eps = tuple((Snapshot(smo.candidate_graph.version, s.tick_idx, s.live_step_seq, tuple((nid, s.bucket_map().get(nid, 0)) for nid in sorted(smo.candidate_graph.node_ids())), tuple((eid, s.focus_map().get(eid)) for eid in sorted(smo.candidate_graph.focus_entity_ids())), s.buffers, s.draining), frs, tgs) for s, frs, tgs in episodes)
+                    pb_sw = run_pullback_revision(smo.candidate_graph, sw_eps, trainable_nodes=t_nodes, max_param=budget.max_param, weight_caps=budget.weight_caps, bias_caps=budget.bias_caps, n_epochs=budget.n_epochs, n_restarts=budget.n_restarts, learner_seed=budget.learner_seed, rmse_cap=budget.rmse_cap, max_err_cap=budget.max_err_cap, use_anchor_init=budget.use_anchor_init)
+                    ops_used += pb_sw.training_ops
+                    mig = tuple((nid, ((b, b),)) for nid, b in live.snapshot.bucket_map().items()) + ((smo.judge_node_id, ((0, 0),)),)
+                    out = _submit_candidate(live, pb_sw.candidate_graph, new_contract, receipt_uids, "mitosis_switch_judge", f"{token_prefix}_swm", state_migration=mig, switch_witness={"stress": smo.switching_stress.to_json(), "impossibility": smo.impossibility_witness})
                     if out.status == "Committed":
-                        return BrainOutcome("Committed", "compile_principal_law", out, pb_d, None, probes_used, ops_used)
-                    return BrainOutcome("Unknown", "compile_principal_law", out, pb_d, Obstruction("UNKNOWN", target_entity, out.reason), probes_used, ops_used)
-                if dlo.static_principal is None:
-                    return BrainOutcome("Unknown", "compile_principal_law", None, pb_rep, dlo.obstruction, probes_used, ops_used)
+                        return BrainOutcome("Committed", "mitosis_switch_judge", out, pb_sw, None, probes_used, ops_used)
+                    return BrainOutcome("Unknown", "mitosis_switch_judge", out, pb_sw, Obstruction("UNKNOWN", target_entity, out.reason), probes_used, ops_used)
+                if smo.static_principal is None:
+                    return BrainOutcome("Unknown", "mitosis_switch_judge", None, pb_rep, smo.obstruction, probes_used, ops_used)
             if probe_principal_fn is not None:
                 rw = diagnose_and_rewire_principal(candidate_principals, probe_principal_fn, noise_floor=noise_floor, max_probes=budget.max_probes)
                 probes_used += rw.probes_used

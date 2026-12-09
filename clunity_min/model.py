@@ -165,28 +165,6 @@ class FactoredTransition:
             new_coords.append(rmap.get((coords[idx], action, cond_vals), rmap.get((coords[idx], action, ()), coords[idx])))
         return self.encode(new_coords)
 @dataclass(frozen=True)
-class PrincipalRule:
-    regime_key: Tuple[int, ...]; principal_id: Optional[str]
-    def to_json(self) -> Dict[str, Any]:
-        return {"k": list(self.regime_key), "p": self.principal_id}
-@dataclass(frozen=True)
-class PrincipalLaw:
-    """Regime-conditioned dynamic principal selector `focus_t(A)` selecting <= 1 active principal per tick."""
-    regime_conds: Tuple[InputCondSpec, ...] = (); rules: Tuple[PrincipalRule, ...] = ()
-    default_principal: Optional[str] = None; use_bucket: bool = False
-    def select(self, q: Optional[int], cond_vals: Tuple[int, ...]) -> Optional[str]:
-        key = ((q if q is not None else 0),) + cond_vals if self.use_bucket else cond_vals
-        for r in self.rules:
-            if r.regime_key == key: return r.principal_id
-        return self.default_principal
-    def referenced_principals(self) -> Tuple[str, ...]:
-        ps = [r.principal_id for r in self.rules if r.principal_id is not None]
-        if self.default_principal is not None: ps.append(self.default_principal)
-        return tuple(sorted(set(ps)))
-    def to_json(self) -> Dict[str, Any]:
-        return {"c": [[ic.port_id, ic.op, ic.threshold] for ic in self.regime_conds], "d": self.default_principal,
-                "r": [r.to_json() for r in self.rules], "ub": 1 if self.use_bucket else 0}
-@dataclass(frozen=True)
 class SwitchRecord:
     entity_id: str; tick_idx: int; from_principal: Optional[str]; to_principal: Optional[str]
     regime_sig: Tuple[int, ...]; witness_digest: str
@@ -206,7 +184,6 @@ class Node:
     factored_transition: Optional[FactoredTransition] = None
     candidate_principals: Tuple[str, ...] = ()
     action_source: Optional[str] = None
-    principal_law: Optional[PrincipalLaw] = None
     def output_map(self) -> Dict[str, PortReadout]:
         return {r.field_name: r for r in self.outputs}
     def next_bucket(self, q: int, action: str, cond_vals: Tuple[int, ...]) -> int:
@@ -248,13 +225,10 @@ class Package:
     package_id: str; members: Tuple[str, ...]
     input_bindings: Tuple[PackageInput, ...] = (); output_bindings: Tuple[PackageOutput, ...] = ()
     action_targets: Tuple[str, ...] = (); candidate_principals: Tuple[str, ...] = (); contract_ids: Tuple[str, ...] = ()
-    principal_law: Optional[PrincipalLaw] = None
     def to_json(self) -> Dict[str, Any]:
-        d: Dict[str, Any] = {"atgts": list(self.action_targets), "cands": list(self.candidate_principals), "cids": list(self.contract_ids),
+        return {"atgts": list(self.action_targets), "cands": list(self.candidate_principals), "cids": list(self.contract_ids),
                 "ins": [i.to_json() for i in sorted(self.input_bindings, key=lambda x: (x.port_id, x.target_id, x.target_port))],
                 "members": list(self.members), "outs": [o.to_json() for o in sorted(self.output_bindings, key=lambda x: x.field_name)], "pid": self.package_id}
-        if self.principal_law is not None: d["plaw"] = self.principal_law.to_json()
-        return d
 @dataclass(frozen=True)
 class Graph:
     version: int; nodes: Tuple[Node, ...]; channels: Tuple[Channel, ...]; receivers: Tuple[Receiver, ...]; packages: Tuple[Package, ...] = ()
@@ -292,7 +266,7 @@ class Graph:
         parent_id = self.parent_map().get(existing_member)
         if parent_id is None or not extra_members: return self.packages
         extras = [m for m in extra_members if m]
-        return tuple(Package(p.package_id, tuple(sorted(set(p.members) | set(extras))), p.input_bindings, p.output_bindings, tuple(sorted(set(p.action_targets) | set(extras))), p.candidate_principals, p.contract_ids, p.principal_law) if p.package_id == parent_id else p for p in self.packages)
+        return tuple(Package(p.package_id, tuple(sorted(set(p.members) | set(extras))), p.input_bindings, p.output_bindings, tuple(sorted(set(p.action_targets) | set(extras))), p.candidate_principals, p.contract_ids) if p.package_id == parent_id else p for p in self.packages)
     def receiver_map(self) -> Dict[str, Receiver]:
         return {r.receiver_id: r for r in self.receivers}
     def replace_node(self, new_node: Node, new_version: Optional[int] = None) -> Graph:
@@ -308,11 +282,10 @@ class Graph:
                 for c in sorted(self.channels, key=lambda x: x.channel_id)
             ],
             "nodes": [
-                {**{"actions": list(n.actions), "bias": [b.to_json() for b in n.bias], "candidate_principals": list(n.candidate_principals),
-                    "capacity_limit": n.capacity_limit, "factored_sizes": list(n.factored_transition.factor_sizes) if n.factored_transition else None,
-                    "init_bucket": n.init_bucket, "node_id": n.node_id, "num_buckets": n.num_buckets, "outputs": [o.to_json() for o in n.outputs],
-                    "transitions": [[q, a, list(cv), qn] for q, a, cv, qn in n.transitions], "weights": [[w.to_json() for w in row] for row in n.weights]},
-                 **({"plaw": n.principal_law.to_json()} if n.principal_law is not None else {})}
+                {"actions": list(n.actions), "bias": [b.to_json() for b in n.bias], "candidate_principals": list(n.candidate_principals),
+                 "capacity_limit": n.capacity_limit, "factored_sizes": list(n.factored_transition.factor_sizes) if n.factored_transition else None,
+                 "init_bucket": n.init_bucket, "node_id": n.node_id, "num_buckets": n.num_buckets, "outputs": [o.to_json() for o in n.outputs],
+                 "transitions": [[q, a, list(cv), qn] for q, a, cv, qn in n.transitions], "weights": [[w.to_json() for w in row] for row in n.weights]}
                 for n in sorted(self.nodes, key=lambda x: x.node_id)
             ],
             "version": self.version,

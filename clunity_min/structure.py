@@ -3,8 +3,8 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
-from .kernel import _resolve_pkg_input, expand_frame, is_package_zero_tick_closed, resolve_schedule_and_channels
-from .model import ABSENT, BIPOLAR_ZERO, Bipolar, Channel, FactoredTransition, Frame, Graph, InputCondSpec, InputPort, Node, Obstruction, Package, PackageInput, PackageOutput, PortReadout, PrincipalLaw, PrincipalRule, Snapshot, lcg_next
+from .kernel import SupervisionTarget, _resolve_pkg_input, expand_frame, is_package_zero_tick_closed, resolve_schedule_and_channels, run_pullback_revision
+from .model import ABSENT, BIPOLAR_ZERO, Bipolar, Channel, FactoredTransition, Frame, Graph, InputPort, Node, Obstruction, Package, PackageInput, PackageOutput, PortReadout, Receiver, Snapshot, lcg_next, make_snapshot
 @dataclass(frozen=True)
 class RewireOutcome:
     ok: bool
@@ -56,50 +56,78 @@ def diagnose_and_rewire_principal(
         return RewireOutcome(False, None, found, probes, Obstruction("UNKNOWN", "ambiguous_multiple_causal_sources"))
     return RewireOutcome(True, found[0][0], found[0][1], probes, None)
 @dataclass(frozen=True)
-class DynamicLawOutcome:
-    ok: bool; candidate_graph: Optional[Graph]; principal_law: Optional[PrincipalLaw]; static_principal: Optional[str]
-    impossibility_witness: Tuple[Tuple[str, Tuple[int, ...]], ...]; probes_used: int; obstruction: Optional[Obstruction] = None
-def discover_dynamic_principal_law(
+class SwitchMitosisOutcome:
+    ok: bool; candidate_graph: Optional[Graph]; judge_node_id: Optional[str]; static_principal: Optional[str]
+    switching_stress: Bipolar; impossibility_witness: Tuple[Tuple[str, Tuple[int, ...]], ...]
+    probes_used: int; training_ops: int; obstruction: Optional[Obstruction] = None
+def discover_switch_mitosis(
     graph: Graph, snapshot: Snapshot, target_entity: str, episodes: Sequence[Tuple[Snapshot, Sequence[Frame], Sequence[Any]]],
     candidate_principals: Sequence[str], probe_regime_fn: Callable[[Tuple[int, ...], str, int, int], Tuple[int, int]],
-    regime_conds: Sequence[InputCondSpec], *, noise_floor: int = 0, max_probes: int = 64,
-) -> DynamicLawOutcome:
-    """Discovers regime-conditioned `PrincipalLaw` when no single fixed principal covers all observed regimes."""
-    pkg_map, rkeys_s = graph.package_map(), set()
+    regime_ports: Sequence[str], *, prior_switching_stress: Bipolar = BIPOLAR_ZERO, noise_floor: int = 0, max_probes: int = 64, learner_seed: int = 1,
+) -> SwitchMitosisOutcome:
+    """Fissions a homogeneous judge node (`{target}_SW`) wired to `__FOCUS__` when switching stress proves fixed-principal impossibility."""
+    node_map, pkg_map, rkeys_s = {n.node_id: n for n in graph.nodes}, graph.package_map(), set()
+    def _val_i(v: Any) -> int:
+        return v.net if isinstance(v, Bipolar) else (0 if v is ABSENT else int(v))
     for _s, frames, _ts in episodes:
         if not frames: continue
         fr_raw, fr = frames[0], expand_frame(graph, frames[0])
         if target_entity in pkg_map:
             raw_p = fr_raw.external_inputs.get(target_entity, {})
-            rk = tuple(ic.evaluate(raw_p[ic.port_id] if ic.port_id in raw_p else fr.external_inputs.get(_resolve_pkg_input(graph, target_entity, ic.port_id)[0][0], {}).get(_resolve_pkg_input(graph, target_entity, ic.port_id)[0][1], ABSENT)) for ic in regime_conds)
+            rk = tuple(_val_i(raw_p[pid] if pid in raw_p else fr.external_inputs.get(_resolve_pkg_input(graph, target_entity, pid)[0][0], {}).get(_resolve_pkg_input(graph, target_entity, pid)[0][1], ABSENT)) for pid in regime_ports)
         else:
             slots = fr.external_inputs.get(target_entity, {})
-            rk = tuple(ic.evaluate(slots.get(ic.port_id, ABSENT)) for ic in regime_conds)
+            rk = tuple(_val_i(slots.get(pid, ABSENT)) for pid in regime_ports)
         rkeys_s.add(rk)
     if not rkeys_s:
-        return DynamicLawOutcome(False, None, None, None, (), 0, Obstruction("UNKNOWN", target_entity, "no_observable_regimes"))
+        return SwitchMitosisOutcome(False, None, None, None, prior_switching_stress, (), 0, 0, Obstruction("UNKNOWN", target_entity, "no_observable_regimes"))
     rkeys, probes, regime_map = sorted(rkeys_s), 0, {}
     for rk in rkeys:
         active: List[str] = []
         for src in candidate_principals:
             if probes + 2 > max_probes:
-                return DynamicLawOutcome(False, None, None, None, (), probes, Obstruction("UNKNOWN", target_entity, "dynlaw_budget_exhausted"))
+                return SwitchMitosisOutcome(False, None, None, None, prior_switching_stress, (), probes, 0, Obstruction("UNKNOWN", target_entity, "sw_mitosis_budget_exhausted"))
             y1, y2 = probe_regime_fn(rk, src, 1, 5); probes += 2
             if abs(y1 - y2) > noise_floor: active.append(src)
         if len(active) != 1:
-            return DynamicLawOutcome(False, None, None, None, (), probes, Obstruction("UNKNOWN", target_entity, f"ambiguous_or_noisy_regime:{rk}"))
+            return SwitchMitosisOutcome(False, None, None, None, prior_switching_stress, (), probes, 0, Obstruction("UNKNOWN", target_entity, f"ambiguous_or_noisy_regime:{rk}"))
         regime_map[rk] = active[0]
-    uniq = sorted(set(regime_map.values()))
-    if len(uniq) == 1:
-        return DynamicLawOutcome(False, None, None, uniq[0], (), probes, None)
+    counts: Dict[str, int] = {}
+    for s in regime_map.values(): counts[s] = counts.get(s, 0) + 1
+    cnts = sorted(counts.values(), reverse=True)
+    sw_stress = Bipolar(cnts[0] + prior_switching_stress.pos, sum(cnts[1:]) + prior_switching_stress.neg)
+    uniq = sorted(counts)
+    if len(uniq) == 1 and prior_switching_stress.stress == 0:
+        return SwitchMitosisOutcome(False, None, None, uniq[0], sw_stress, (), probes, 0, None)
     imp_w = tuple((c, next(rk for rk in rkeys if regime_map[rk] != c)) for c in candidate_principals)
-    plaw = PrincipalLaw(tuple(regime_conds), tuple(PrincipalRule(rk, regime_map[rk]) for rk in rkeys), regime_map[rkeys[0]], False)
+    orig_cands = pkg_map[target_entity].candidate_principals if target_entity in pkg_map else node_map[target_entity].candidate_principals
+    cands = orig_cands if set(candidate_principals).issubset(set(orig_cands)) else tuple(candidate_principals)
+    sw_ports: List[InputPort] = []
+    for pid in regime_ports:
+        if target_entity in pkg_map:
+            lid, lport = _resolve_pkg_input(graph, target_entity, pid)[0]
+            ip = next((p for p in node_map[lid].input_ports if p.port_id == lport), InputPort(lport, 0, 16))
+        else:
+            ip = next((p for p in node_map[target_entity].input_ports if p.port_id == pid), InputPort(pid, 0, 16))
+        sw_ports.append(InputPort(pid, ip.min_val, ip.max_val, ip.optional, ip.default_bipolar, True, ip.max_pole_cap))
+    sw_id = f"{target_entity}_SW"
+    sw_init = Node(sw_id, 1, 4, 0, ("STEP",), tuple(sw_ports), (Bipolar(0, 0),), (tuple(Bipolar(0, 0) for _ in sw_ports),), (PortReadout("sel", "scalar", 1, -1, 0, learnable=True),), (), ((0, "STEP", (), 0),), None, (), target_entity if target_entity in node_map else None)
+    g_sw = Graph(1, (sw_init,), (Channel("ch_sw_rx", sw_id, "sel", "__SW_RX__", "sel", 0, dest_is_external=True),), (Receiver("__SW_RX__", {"sel": (-32, 32)}),))
+    s_sw0 = make_snapshot(g_sw)
+    sw_eps = tuple((s_sw0, (Frame(external_inputs={sw_id: dict(zip(regime_ports, rk))}),), (SupervisionTarget(0, "__SW_RX__", "sel", cands.index(regime_map[rk])),)) for rk in rkeys)
+    pb_sw = run_pullback_revision(g_sw, sw_eps, trainable_nodes=(sw_id,), max_param=4, n_epochs=120, n_restarts=12, learner_seed=learner_seed)
+    if pb_sw.obstruction.kind != "NONE" or pb_sw.train_exact_errors > 0:
+        return SwitchMitosisOutcome(False, None, None, None, sw_stress, imp_w, probes, pb_sw.training_ops, Obstruction("UNKNOWN", target_entity, "judge_node_fit_failed"))
+    trained_sw = pb_sw.candidate_graph.node(sw_id)
+    ch_ctrl = Channel(f"ch_{sw_id}_focus_{target_entity}", sw_id, "sel", target_entity, "__FOCUS__", delay=0)
     if target_entity in pkg_map:
-        cand_g = Graph(graph.version + 1, graph.nodes, graph.channels, graph.receivers, tuple(Package(p.package_id, p.members, p.input_bindings, p.output_bindings, p.action_targets, p.candidate_principals, p.contract_ids, plaw) if p.package_id == target_entity else p for p in graph.packages))
+        new_nodes = graph.nodes + (trained_sw,)
+        new_pkgs = tuple(Package(p.package_id, tuple(sorted(set(p.members) | {sw_id})), p.input_bindings + tuple(PackageInput(pid, sw_id, pid, False) for pid in regime_ports), p.output_bindings, tuple(sorted(set(p.action_targets) | {sw_id})), cands, p.contract_ids) if p.package_id == target_entity else p for p in graph.packages)
     else:
-        nd = graph.node(target_entity)
-        cand_g = graph.replace_node(Node(nd.node_id, nd.num_buckets, nd.capacity_limit, nd.init_bucket, nd.actions, nd.input_ports, nd.bias, nd.weights, nd.outputs, nd.input_conds, nd.transitions, nd.factored_transition, nd.candidate_principals, nd.action_source, plaw))
-    return DynamicLawOutcome(True, cand_g, plaw, None, imp_w, probes, None)
+        new_nodes = tuple(Node(n.node_id, n.num_buckets, n.capacity_limit, n.init_bucket, n.actions, n.input_ports, n.bias, n.weights, n.outputs, n.input_conds, n.transitions, n.factored_transition, cands, n.action_source) if n.node_id == target_entity else n for n in graph.nodes) + (trained_sw,)
+        new_pkgs = graph.add_members_to_parent(target_entity, (sw_id,))
+    cand_g = Graph(graph.version + 1, new_nodes, graph.channels + (ch_ctrl,), graph.receivers, new_pkgs)
+    return SwitchMitosisOutcome(True, cand_g, sw_id, None, sw_stress, imp_w, probes, pb_sw.training_ops, None)
 def _discover_orbit(
     sub_acts: Sequence[str],
     query: Callable[[Tuple[str, ...]], int],
@@ -210,7 +238,7 @@ def refine_quotient_suffix(
             tuple(tuple(BIPOLAR_ZERO for _ in nd.input_ports) for _ in range(n_q)),
             nd.outputs, nd.input_conds,
             tuple((q, a, (), trans[(q, a)]) for q in range(n_q) for a in alphabet),
-            None, nd.candidate_principals, nd.action_source, nd.principal_law,
+            None, nd.candidate_principals, nd.action_source,
         )
         return QuotientOutcome(True, graph.replace_node(new_nd), n_q, queries, max_depth, trans, out_of, tuple(reps), None)
     except TimeoutError:
@@ -314,7 +342,7 @@ def discover_product_and_mitosis(
                 biases = tuple(Bipolar.signed(cell_outs[(i, j)]) for i in range(nl) for j in range(nr))
                 flat_trans = tuple((i * nr + j, a, (), (t_l[(i, a)] * nr + j) if a in al else (i * nr + t_r[(j, a)])) for i in range(nl) for j in range(nr) for a in alphabet )
                 new_nd = Node(nd.node_id, total_states, nd.capacity_limit, 0, tuple(alphabet), nd.input_ports, biases,
-                              tuple(tuple(BIPOLAR_ZERO for _ in nd.input_ports) for _ in range(total_states)), nd.outputs, nd.input_conds, flat_trans, ft, nd.candidate_principals, nd.action_source, nd.principal_law)
+                              tuple(tuple(BIPOLAR_ZERO for _ in nd.input_ports) for _ in range(total_states)), nd.outputs, nd.input_conds, flat_trans, ft, nd.candidate_principals, nd.action_source)
                 return ProductMitosisOutcome(True, graph.replace_node(new_nd), "factor_in_node", (nl, nr), queries, 0, ((target_node, ((0, live_q),)),), None)
             if nl > capacity_limit or nr > capacity_limit:
                 return ProductMitosisOutcome(False, None, "unknown", (nl, nr), queries, 0, (), Obstruction("CAPACITY_WALL", target_node, (nl, nr, capacity_limit)))
@@ -330,7 +358,7 @@ def discover_product_and_mitosis(
                             tuple(Bipolar.signed(v) for v in r_vals),
                             tuple((Bipolar(1, 0),) + tuple(BIPOLAR_ZERO for _ in nd.input_ports) for _ in range(nr)),
                             nd.outputs, nd.input_conds,
-                            tuple((j, a, (), t_r[(j, a)] if a in ar else j) for j in range(nr) for a in alphabet), None, nd.candidate_principals, nd.action_source, nd.principal_law)
+                            tuple((j, a, (), t_r[(j, a)] if a in ar else j) for j in range(nr) for a in alphabet), None, nd.candidate_principals, nd.action_source)
                 ch_lr = Channel(f"ch_{hl_id}_to_{target_node}", hl_id, "l_out", target_node, "in_l", delay=0)
                 cand_g = Graph(graph.version + 1, tuple(r_nd if n.node_id == target_node else n for n in graph.nodes) + (hl_nd,), graph.channels + (ch_lr,), graph.receivers, graph.add_members_to_parent(target_node, (hl_id,)))
                 mig = ((target_node, ((0, live_ij[1]),)), (hl_id, ((0, live_ij[0]),)))
@@ -381,7 +409,7 @@ def grow_expressivity_branches(
                     div if r.field_name == out_t.field_name else r.divisor, r.threshold, r.learnable, r.immutable_old)
         for r in tgt.outputs
     )
-    new_tgt = Node(tgt.node_id, tgt.num_buckets, tgt.capacity_limit, tgt.init_bucket, tgt.actions, tuple(in_ports_tgt), tgt.bias, (tuple(init_w_tgt),), new_outs, tgt.input_conds, tgt.transitions, tgt.factored_transition, tgt.candidate_principals, tgt.action_source, tgt.principal_law)
+    new_tgt = Node(tgt.node_id, tgt.num_buckets, tgt.capacity_limit, tgt.init_bucket, tgt.actions, tuple(in_ports_tgt), tgt.bias, (tuple(init_w_tgt),), new_outs, tgt.input_conds, tgt.transitions, tgt.factored_transition, tgt.candidate_principals, tgt.action_source)
     return Graph(graph.version + 1, tuple(new_tgt if n.node_id == target_node else n for n in graph.nodes) + tuple(branch_nodes), tuple(kept_chs) + tuple(new_chs), graph.receivers, graph.add_members_to_parent(target_node, tuple(n.node_id for n in branch_nodes)))
 @dataclass(frozen=True)
 class PackageOutcome:
@@ -416,7 +444,9 @@ def plan_package(
     in_eps: List[Tuple[str, str]] = [(ch.dest_id, ch.dest_slot) for ch in in_chs]
     for mid in m_sorted:
         if mid in node_map:
-            in_eps.extend((mid, p.port_id) for p in node_map[mid].input_ports if p.accepts_external and (mid, p.port_id) not in internally_driven and (mid, p.port_id) not in p_driven)
+            asrc = node_map[mid].action_source
+            src_ports = {sp.port_id for sp in node_map[asrc].input_ports} if (asrc and asrc in mset and asrc in node_map) else set()
+            in_eps.extend((mid, p.port_id) for p in node_map[mid].input_ports if p.accepts_external and p.port_id not in src_ports and (mid, p.port_id) not in internally_driven and (mid, p.port_id) not in p_driven)
         else:
             in_eps.extend((mid, ib.port_id) for ib in pkg_map[mid].input_bindings if (not ib.principal_bound) and (mid, ib.port_id) not in internally_driven and (mid, ib.port_id) not in p_driven)
     in_eps = list(dict.fromkeys(sorted(in_eps)))
@@ -449,6 +479,6 @@ def bind_package_principal_port(
     port_id: str = "p_in", source_field: str = "val", candidate_principals: Sequence[str] = (),
 ) -> Graph:
     pkg = graph.package(package_id)
-    new_pkg = Package(pkg.package_id, pkg.members, pkg.input_bindings + (PackageInput(port_id, target_member, target_port, True),), pkg.output_bindings, pkg.action_targets, tuple(candidate_principals) if candidate_principals else pkg.candidate_principals, pkg.contract_ids, pkg.principal_law)
+    new_pkg = Package(pkg.package_id, pkg.members, pkg.input_bindings + (PackageInput(port_id, target_member, target_port, True),), pkg.output_bindings, pkg.action_targets, tuple(candidate_principals) if candidate_principals else pkg.candidate_principals, pkg.contract_ids)
     ch = Channel(f"ch_{package_id}_principal", "__PRINCIPAL__", source_field, package_id, port_id, 0, True, False, True)
     return Graph(graph.version + 1, graph.nodes, graph.channels + (ch,), graph.receivers, tuple(new_pkg if p.package_id == package_id else p for p in graph.packages))

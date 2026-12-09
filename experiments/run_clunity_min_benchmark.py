@@ -26,7 +26,6 @@ from clunity_min import (
     ContractCase,
     Frame,
     Graph,
-    InputCondSpec,
     InputPort,
     LiveSystem,
     Node,
@@ -498,10 +497,11 @@ def _run_dynamic_principal_seed(idx: int) -> Dict[str, Any]:
     l_ap = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
     r_noise = check_and_commit(l_ap, Proposal("n", 1, "n", g0, (("A", "C"),), (), (), _issue(oracle, l_ap, "n", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), {"source": "C", "delta": 1, "noise_floor": 2}))
     r_bc0 = check_and_commit(l_ap, Proposal("bc0", l_ap.graph.version, "bc0", g0, (("A", "C"),), (), (), _issue(oracle, l_ap, "bc", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), {"source": "C", "delta": 8, "noise_floor": 2, "t": 1}))
+    sw_s1 = l_ap.switching_stress("A")
     r_rev_bad = check_and_commit(l_ap, Proposal("cbb", l_ap.graph.version, "cbb", g0, (("A", "B"),), (), (), _issue(oracle, l_ap, "cb", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (0,), None))
     r_rev_ok = check_and_commit(l_ap, Proposal("cb1", l_ap.graph.version, "cb1", g0, (("A", "B"),), (), (), _issue(oracle, l_ap, "cb1", "OUT_NEW", "v"), (("A", ((0, 0),)),), "rewire_principal", (1,), {"source": "B", "delta": 8, "noise_floor": 2, "t": 2}))
-    ap_ok = ("GATE_ANTIPINGPONG_NOISE_WOBBLE" in r_noise.reason and r_bc0.status == "Committed" and "GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE" in r_rev_bad.reason and r_rev_ok.status == "Committed")
-    # 2. Fixed-principal impossibility + higher-order PrincipalLaw compilation + 6-tick B<->C live alternating stream
+    ap_ok = ("GATE_ANTIPINGPONG_NOISE_WOBBLE" in r_noise.reason and r_bc0.status == "Committed" and sw_s1.stress == 0 and "GATE_ANTIPINGPONG_SAME_REGIME_NO_EVIDENCE" in r_rev_bad.reason and r_rev_ok.status == "Committed" and l_ap.switching_stress("A").stress == 1)
+    # 2. Fixed-principal impossibility + switching-stress mitosis A_SW + 6-tick B<->C live alternating stream + U_SYS packaging
     l_dl = LiveSystem(g0, make_snapshot(g0, focus={"A": "B"}), oracle, old_contracts=(old_ct,))
     s0 = l_dl.snapshot
     ep_d = (
@@ -516,8 +516,8 @@ def _run_dynamic_principal_seed(idx: int) -> Dict[str, Any]:
     ep_c = tuple((Snapshot(s.version, s.tick_idx, s.live_step_seq, s.buckets, (("A", "C"),), s.buffers, s.draining), frs, tgs) for s, frs, tgs in ep_d)
     imp_ok = (detect_same_visible_conflict(g0, ep_d, "A") is not None and detect_same_visible_conflict(g0, ep_c, "A") is not None)
     ct_d = TaskContract("dl", "OUT_NEW", "v", tuple(ContractCase(f"dc{i}", s0.buckets, (fr,), "OUT_NEW", "v", (tgs[0].target_value,), s0.focus) for i, (_s, (fr,), tgs) in enumerate(ep_d[:4])))
-    out = brain.revise_and_commit(l_dl, target_node="A", episodes=ep_d, new_contract=ct_d, receipt_uids=_issue(oracle, l_dl, "dl", "OUT_NEW", "v"), candidate_principals=("B", "C"), regime_conds=(InputCondSpec("ctx", "exact_net"),), probe_regime_fn=lambda rk, src, a, b: (gain * a, gain * b) if ((rk == (0,) and src == p0_name) or (rk == (1,) and src == p1_name)) else (5, 5), noise_floor=1, budget=RevisionBudget(max_param=8, n_epochs=140, n_restarts=4, learner_seed=idx + 1))
-    stream_ok = (out.status == "Committed" and out.edit_kind == "compile_principal_law")
+    out = brain.revise_and_commit(l_dl, target_node="A", episodes=ep_d, new_contract=ct_d, receipt_uids=_issue(oracle, l_dl, "dl", "OUT_NEW", "v"), candidate_principals=("B", "C"), regime_ports=("ctx",), probe_regime_fn=lambda rk, src, a, b: (gain * a, gain * b) if ((rk == (0,) and src == p0_name) or (rk == (1,) and src == p1_name)) else (5, 5), noise_floor=1, budget=RevisionBudget(max_param=8, n_epochs=140, n_restarts=4, learner_seed=idx + 1))
+    stream_ok = (out.status == "Committed" and out.edit_kind == "mitosis_switch_judge" and "A_SW" in l_dl.graph.node_ids())
     prev_old = None
     foci = []
     for t_i in range(6):
@@ -529,7 +529,10 @@ def _run_dynamic_principal_seed(idx: int) -> Dict[str, Any]:
         prev_old = x_v + gain * p_val
     l_dl.step_live(Frame(external_inputs={"A": {"ctx": 1, "x": 6}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
     sr_o = l_dl.step_live(Frame(external_inputs={"A": {"ctx": 0, "x": 2}}, env_readings={"B": {"val": 0}, "C": {"val": 0}}))
-    stream_ok = stream_ok and (sr_o.slot_deliveries[("OUT_OLD", "v")] == 6) and (foci == [p0_name, p1_name, p0_name, p1_name, p0_name, p1_name])
+    p_sys = brain.package_subgraph(l_dl, ("A_SW", "A"), "U_SYS", _issue(oracle, l_dl, "psys", "OUT_NEW", "v"), principal_port="p_in", principal_target=("A", "p_in"), candidate_principals=("B", "C"))
+    sr_sys = l_dl.step_live(Frame(external_inputs={"U_SYS": {"ctx": 1, "x": 3}}, env_readings={"B": {"val": 5}, "C": {"val": 4}}))
+    p_sys_exp = 5 if p1_name == "B" else 4
+    stream_ok = stream_ok and (sr_o.slot_deliveries[("OUT_OLD", "v")] == 6) and (foci == [p0_name, p1_name, p0_name, p1_name, p0_name, p1_name]) and (p_sys.status == "Committed") and (sr_sys.slot_deliveries[("OUT_NEW", "v")] == 3 + gain * p_sys_exp)
     return {"seed": seed, "antipingpong_ok": int(ap_ok), "fixed_imp_ok": int(imp_ok), "stream_ok": int(stream_ok), "ok": int(ap_ok and imp_ok and stream_ok), "ops": out.training_ops}
 
 
